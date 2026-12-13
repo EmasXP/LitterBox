@@ -141,7 +141,7 @@ def test_suggest_rename_complex_filename(qapp):
         existing = Path(tmpdir) / "archive.tar.gz"
         existing.touch()
 
-        (Path(tmpdir) / "archive.tar (1).gz").touch()
+        (Path(tmpdir) / "archive (1).tar.gz").touch()
 
         # Create dialog
         dlg = ConflictDialog(
@@ -151,9 +151,9 @@ def test_suggest_rename_complex_filename(qapp):
             existing_path=str(existing)
         )
 
-        # Should suggest archive.tar (2).gz (stem is "archive.tar", suffix is ".gz")
+        # The compound extension stays intact, same scheme as the transfer engine.
         suggested = dlg.rename_edit.text()
-        assert suggested == "archive.tar (2).gz"
+        assert suggested == "archive (2).tar.gz"
 
 
 def test_rename_button_disabled_when_name_exists(qapp):

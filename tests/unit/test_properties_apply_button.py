@@ -35,9 +35,10 @@ def test_apply_button_lives_inside_open_with_group(qapp, qtbot, html_file):
     (inside the Open With group), not in the bottom button row."""
     default_app = _make_app("Firefox", "/usr/share/applications/firefox.desktop")
 
-    with patch("ui.properties_dialog.ApplicationManager") as MockMgr:
-        mgr = MockMgr.return_value
+    with patch("ui.properties_dialog.get_application_manager") as get_mgr:
+        mgr = get_mgr.return_value
         mgr.get_mime_type.return_value = "text/html"
+        mgr.mime_comment.return_value = "HTML document"
         mgr.get_default_application.return_value = default_app
         mgr.get_ranked_applications_for_file.return_value = [default_app]
 
@@ -73,9 +74,10 @@ def test_apply_button_enables_when_different_app_selected(qapp, qtbot, html_file
     default_app = _make_app("Firefox", "/usr/share/applications/firefox.desktop")
     other_app = _make_app("Chromium", "/usr/share/applications/chromium.desktop")
 
-    with patch("ui.properties_dialog.ApplicationManager") as MockMgr:
-        mgr = MockMgr.return_value
+    with patch("ui.properties_dialog.get_application_manager") as get_mgr:
+        mgr = get_mgr.return_value
         mgr.get_mime_type.return_value = "text/html"
+        mgr.mime_comment.return_value = "HTML document"
         mgr.get_default_application.return_value = default_app
         mgr.get_ranked_applications_for_file.return_value = [default_app, other_app]
 

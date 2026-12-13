@@ -146,13 +146,14 @@ def test_properties_dialog_shows_file_count_for_folder(qapp, qtbot, tmp_path):
 
     # Wait for calculation to complete (use QTimer to check periodically)
     def check_completed():
-        return "Calculating..." not in dialog.file_count_label.text()
+        text = dialog.file_count_label.text()
+        return "Calculating" not in text and "…" not in text
 
     # Wait up to 2 seconds for calculation
     qtbot.waitUntil(check_completed, timeout=2000)
 
     # Verify the file count is correct
-    assert "3" in dialog.file_count_label.text(), f"Expected '3' in label, got: {dialog.file_count_label.text()}"
+    assert dialog.file_count_label.text() == "3 files, 1 folder"
     assert "file" in dialog.file_count_label.text().lower(), "Label should contain 'file' or 'files'"
 
     # Clean up

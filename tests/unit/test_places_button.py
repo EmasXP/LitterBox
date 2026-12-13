@@ -139,3 +139,21 @@ class TestPlacesButton:
         root_place = next((p for p in places if p.name == 'Root'), None)
         assert root_place is not None
         assert root_place.icon == 'drive-harddisk'
+
+
+def test_menu_shows_bookmark_added_after_creation(qapp, tmp_path):
+    """'Add to Places' must appear the next time the menu opens."""
+    from core.places_manager import PlacesManager
+    folder = tmp_path / "Projects"
+    folder.mkdir()
+    button = PlacesButton()
+    menu = button.menu()
+    before = [a.text() for a in menu.actions()]
+    assert "Projects" not in before
+    assert PlacesManager().add_bookmark(str(folder))
+    menu.aboutToShow.emit()
+    assert button.menu() is menu
+    assert "Projects" in [a.text() for a in menu.actions()]
+    PlacesManager().remove_bookmark(str(folder))
+    menu.aboutToShow.emit()
+    assert "Projects" not in [a.text() for a in menu.actions()]

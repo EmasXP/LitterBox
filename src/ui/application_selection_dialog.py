@@ -1,35 +1,55 @@
 """
-Application selection dialog for "Open with" functionality
+"Open With" dialog: pick an application for a file, optionally making it
+the default for the file's type.
+
+Recommended applications (those that declare the file's type) are listed
+first, with the current default on top. "Show all applications" lists
+every installed application, and typing filters the list.
 """
-from PyQt6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel,
-                             QListWidget, QListWidgetItem, QPushButton,
-                             QMessageBox, QFrame)
-from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtGui import QIcon, QFont
-from core.application_manager import ApplicationManager, DesktopApplication
-from typing import Optional, List
+import os
+from typing import List, Optional
+
+from PyQt6.QtCore import QSize, Qt, pyqtSignal
+from PyQt6.QtGui import QIcon, QPixmap
+from PyQt6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QLabel,
+                             QLineEdit, QListWidget, QListWidgetItem,
+                             QPushButton, QVBoxLayout)
+
+from core.application_manager import (DesktopApplication,
+                                      get_application_manager)
+
+ICON_SIZE = 22
+
+
+def _app_icon(app: DesktopApplication) -> QIcon:
+    name = getattr(app, 'icon', '') or ''
+    if os.path.isabs(name) and os.path.exists(name):
+        return QIcon(name)
+    icon = QIcon.fromTheme(name) if name else QIcon()
+    if icon.isNull():
+        icon = QIcon.fromTheme("application-x-executable")
+    if icon.isNull():
+        # Reserve the icon's space so every row has the same height.
+        blank = QPixmap(ICON_SIZE, ICON_SIZE)
+        blank.fill(Qt.GlobalColor.transparent)
+        icon = QIcon(blank)
+    return icon
 
 
 class ApplicationListItem(QListWidgetItem):
-    """Custom list item for applications"""
+    """List row for one application."""
 
     def __init__(self, application: DesktopApplication, is_default: bool = False):
         super().__init__()
         self.application = application
         self.is_default = is_default
-
-        # Set the display text
-        display_text = application.name
-        if is_default:
-            display_text += " (default)"
-
-        self.setText(display_text)
-
-        # Store the application as user data
+        self.setText(f"{application.name} (default)" if is_default else application.name)
+        self.setIcon(_app_icon(application))
+        tip = getattr(application, 'comment', '') or getattr(application, 'generic_name', '')
+        if isinstance(tip, str) and tip:
+            self.setToolTip(tip)
         self.setData(Qt.ItemDataRole.UserRole, application)
         self.setData(Qt.ItemDataRole.UserRole + 1, is_default)
-
-        # Make default application bold
         if is_default:
             font = self.font()
             font.setBold(True)
@@ -37,179 +57,164 @@ class ApplicationListItem(QListWidgetItem):
 
 
 class ApplicationSelectionDialog(QDialog):
-    """Dialog for selecting an application to open a file"""
+    """Choose an application to open a file with."""
 
-    # Emitted when user selects "Open" with an application
     application_selected = pyqtSignal(object)  # DesktopApplication
-
-    # Emitted when user wants to set a new default application
     default_changed = pyqtSignal(object)  # DesktopApplication
 
     def __init__(self, file_path: str, parent=None):
         super().__init__(parent)
         self.file_path = file_path
-        self.app_manager = ApplicationManager()
-        self.applications = []
-        self.default_application = None
-
+        self.app_manager = get_application_manager()
+        self.applications: List[DesktopApplication] = []
+        self.default_application: Optional[DesktopApplication] = None
         self.setup_ui()
         self.load_applications()
 
     def setup_ui(self):
-        """Setup the dialog UI"""
         filename = os.path.basename(self.file_path)
-        self.setWindowTitle(f"Open with - {filename}")
-        self.setMinimumSize(400, 300)
+        self.setWindowTitle(f"Open With — {filename}")
+        self.setMinimumSize(420, 420)
         self.setModal(True)
-
         layout = QVBoxLayout(self)
 
-        # Header label
-        header_label = QLabel(f"Choose an application to open '{os.path.basename(self.file_path)}':")
-        header_label.setWordWrap(True)
-        layout.addWidget(header_label)
+        mime = self.app_manager.get_mime_type(self.file_path)
+        kind = self.app_manager.mime_comment(mime) if mime else ""
+        header = QLabel(f"Choose an application to open “{filename}”"
+                        + (f" ({kind})" if isinstance(kind, str) and kind else "") + ":")
+        header.setWordWrap(True)
+        header.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(header)
 
-        # Application list
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText("Search applications")
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.setAccessibleName("Search applications")
+        self.search_edit.textChanged.connect(self._apply_search)
+        layout.addWidget(self.search_edit)
+
         self.app_list = QListWidget()
+        self.app_list.setAccessibleName("Applications")
+        self.app_list.setIconSize(QSize(ICON_SIZE, ICON_SIZE))
         self.app_list.itemDoubleClicked.connect(self.on_item_double_clicked)
-        layout.addWidget(self.app_list)
-
-        # Button layout
-        button_layout = QHBoxLayout()
-
-        # Set as default button
-        self.set_default_btn = QPushButton("Set as Default")
-        self.set_default_btn.clicked.connect(self.set_as_default)
-        self.set_default_btn.setEnabled(False)
-        button_layout.addWidget(self.set_default_btn)
-
-        button_layout.addStretch()
-
-        # Open button
-        open_btn = QPushButton("Open")
-        open_btn.clicked.connect(self.open_with_selected)
-        open_btn.setDefault(True)
-        button_layout.addWidget(open_btn)
-
-        # Cancel button
-        cancel_btn = QPushButton("Cancel")
-        cancel_btn.clicked.connect(self.reject)
-        button_layout.addWidget(cancel_btn)
-
-        layout.addLayout(button_layout)
-
-        # Connect selection change
         self.app_list.itemSelectionChanged.connect(self.on_selection_changed)
+        layout.addWidget(self.app_list)
+        header.setBuddy(self.app_list)
+
+        self.show_all_cb = QCheckBox("Show &all applications")
+        self.show_all_cb.toggled.connect(lambda *_: self.load_applications())
+        layout.addWidget(self.show_all_cb)
+
+        self.status_label = QLabel()
+        self.status_label.setWordWrap(True)
+        self.status_label.setStyleSheet("color: palette(placeholder-text);")
+        self.status_label.hide()
+        layout.addWidget(self.status_label)
+
+        buttons = QDialogButtonBox()
+        self.set_default_btn = QPushButton("Set as &Default")
+        self.set_default_btn.setToolTip("Always open files of this type with the selected application")
+        self.set_default_btn.setEnabled(False)
+        self.set_default_btn.clicked.connect(self.set_as_default)
+        buttons.addButton(self.set_default_btn, QDialogButtonBox.ButtonRole.ResetRole)
+        self.open_btn = buttons.addButton("&Open", QDialogButtonBox.ButtonRole.AcceptRole)
+        buttons.addButton(QDialogButtonBox.StandardButton.Cancel)
+        if self.open_btn is not None:
+            self.open_btn.setDefault(True)
+            self.open_btn.clicked.connect(self.open_with_selected)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.search_edit.setFocus()
 
     def load_applications(self):
-        """Load available applications for the file"""
-        # Get default application
+        """Fill the list (recommended or all applications)."""
         self.default_application = self.app_manager.get_default_application(self.file_path)
+        recommended = list(self.app_manager.get_ranked_applications_for_file(self.file_path))
+        if self.show_all_cb.isChecked():
+            seen = {a.path for a in recommended}
+            others = [a for a in self.app_manager.get_all_visible_applications() if a.path not in seen]
+            self.applications = recommended + others
+        else:
+            self.applications = recommended
 
-        # Get ranked applications (improved heuristic list)
-        try:
-            self.applications = self.app_manager.get_ranked_applications_for_file(self.file_path)
-        except AttributeError:
-            # Fallback if running with older ApplicationManager
-            self.applications = self.app_manager.get_applications_for_file(self.file_path)
-
-        # Clear the list
         self.app_list.clear()
-
-        # Add default application first (if found)
+        default_path = self.default_application.path if self.default_application else None
         if self.default_application:
-            default_item = ApplicationListItem(self.default_application, is_default=True)
-            self.app_list.addItem(default_item)
+            self.app_list.addItem(ApplicationListItem(self.default_application, is_default=True))
+        for app in self.applications:
+            if app.path != default_path:
+                self.app_list.addItem(ApplicationListItem(app))
+        if self.app_list.count() == 0:
+            placeholder = QListWidgetItem("No applications found for this type. Try “Show all applications”.")
+            placeholder.setFlags(Qt.ItemFlag.NoItemFlags)
+            self.app_list.addItem(placeholder)
+        self._apply_search(self.search_edit.text())
 
-            # Add separator line
-            separator = QListWidgetItem()
-            separator.setText("─" * 50)  # Horizontal line
-            separator.setFlags(Qt.ItemFlag.NoItemFlags)  # Make it non-selectable
-            font = separator.font()
-            font.setPointSize(font.pointSize() - 2)
-            separator.setFont(font)
-            separator.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.app_list.addItem(separator)
-
-        # Add other applications (excluding the default one)
-        other_apps = [app for app in self.applications
-                     if not self.default_application or app.path != self.default_application.path]
-
-        for app in other_apps:
-            item = ApplicationListItem(app, is_default=False)
-            self.app_list.addItem(item)
-
-        # Select the first selectable item
-        if self.app_list.count() > 0:
-            self.app_list.setCurrentRow(0)
+    def _apply_search(self, text: str):
+        needle = text.strip().casefold()
+        first_visible = None
+        for row in range(self.app_list.count()):
+            item = self.app_list.item(row)
+            if item is None:
+                continue
+            app = item.data(Qt.ItemDataRole.UserRole)
+            haystack = item.text().casefold()
+            if app is not None:
+                haystack += " " + str(getattr(app, 'generic_name', '') or '').casefold()
+            hidden = bool(needle) and needle not in haystack
+            item.setHidden(hidden)
+            if not hidden and first_visible is None and item.flags() & Qt.ItemFlag.ItemIsSelectable:
+                first_visible = row
+        current = self.app_list.currentItem()
+        if current is None or current.isHidden():
+            if first_visible is not None:
+                self.app_list.setCurrentRow(first_visible)
+            else:
+                self.app_list.setCurrentRow(-1)
+        self.on_selection_changed()
 
     def on_selection_changed(self):
-        """Handle selection change"""
-        current_item = self.app_list.currentItem()
-
-        # Check if current item is valid and selectable
-        if current_item and current_item.flags() & Qt.ItemFlag.ItemIsSelectable:
-            application = current_item.data(Qt.ItemDataRole.UserRole)
-            is_default = current_item.data(Qt.ItemDataRole.UserRole + 1)
-
-            # Enable "Set as Default" button only if this is not already the default
-            self.set_default_btn.setEnabled(not is_default)
-        else:
-            self.set_default_btn.setEnabled(False)
+        app = self.get_selected_application()
+        is_default = bool(app and self.default_application and app.path == self.default_application.path)
+        self.set_default_btn.setEnabled(app is not None and not is_default)
+        if self.open_btn is not None:
+            self.open_btn.setEnabled(app is not None)
 
     def on_item_double_clicked(self, item: QListWidgetItem):
-        """Handle item double click - open with the application"""
         if item.flags() & Qt.ItemFlag.ItemIsSelectable:
             self.open_with_selected()
 
     def get_selected_application(self) -> Optional[DesktopApplication]:
-        """Get the currently selected application"""
-        current_item = self.app_list.currentItem()
-        if current_item and current_item.flags() & Qt.ItemFlag.ItemIsSelectable:
-            return current_item.data(Qt.ItemDataRole.UserRole)
+        item = self.app_list.currentItem()
+        if item is not None and not item.isHidden() and item.flags() & Qt.ItemFlag.ItemIsSelectable:
+            return item.data(Qt.ItemDataRole.UserRole)
         return None
 
+    def keyPressEvent(self, a0):  # type: ignore[override]
+        # Up/Down in the search field move through the list.
+        if a0 is not None and self.search_edit.hasFocus() and a0.key() in (Qt.Key.Key_Up, Qt.Key.Key_Down):
+            self.app_list.setFocus()
+            self.app_list.keyPressEvent(a0)
+            self.search_edit.setFocus()
+            return
+        super().keyPressEvent(a0)
+
     def open_with_selected(self):
-        """Open file with selected application"""
         application = self.get_selected_application()
         if application:
             self.application_selected.emit(application)
             self.accept()
-        else:
-            QMessageBox.warning(self, "No Selection", "Please select an application first.")
 
     def set_as_default(self):
-        """Set selected application as default for this file type"""
+        """Make the selected application the default for this file type."""
         application = self.get_selected_application()
         if not application:
-            QMessageBox.warning(self, "No Selection", "Please select an application first.")
             return
-
-        # Confirm the action
-        reply = QMessageBox.question(
-            self, "Set Default Application",
-            f"Set '{application.name}' as the default application for this file type?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-        )
-
-        if reply == QMessageBox.StandardButton.Yes:
-            # Extract desktop filename from the path
-            desktop_file = os.path.basename(application.path)
-
-            success = self.app_manager.set_default_application_for_file(self.file_path, desktop_file)
-            if success:
-                self.default_changed.emit(application)
-                QMessageBox.information(
-                    self, "Default Application Set",
-                    f"'{application.name}' is now the default application for this file type."
-                )
-                # Reload the list to show the new default
-                self.load_applications()
-            else:
-                QMessageBox.warning(
-                    self, "Error",
-                    f"Could not set '{application.name}' as the default application."
-                )
-
-
-import os
+        desktop_id = getattr(application, 'desktop_id', '') or os.path.basename(application.path)
+        if self.app_manager.set_default_application_for_file(self.file_path, desktop_id):
+            self.default_changed.emit(application)
+            self.load_applications()
+            self.status_label.setText(f"{application.name} is now the default for files of this type.")
+        else:
+            self.status_label.setText(f"{application.name} could not be set as the default application.")
+        self.status_label.show()

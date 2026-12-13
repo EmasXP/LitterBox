@@ -963,6 +963,8 @@ class MainWindow(QMainWindow):
         self.toolbar_path_navigator = PathNavigator()
         self.toolbar_path_navigator.path_changed.connect(self.navigate_current_tab_to_path)
         self.toolbar_path_navigator.edit_mode_exited.connect(self._focus_current_file_list)
+        self.toolbar_path_navigator.open_in_new_tab_requested.connect(
+            lambda p: self.add_new_tab(p, activate=False))
         nav_layout.addWidget(self.toolbar_path_navigator)
         toolbar.addWidget(nav_container)
 
@@ -1165,6 +1167,10 @@ class MainWindow(QMainWindow):
         if not current_tab:
             return
         hints = self.toolbar_path_navigator.take_selection_hints()
+        if os.path.lexists(path) and not os.path.isdir(path):
+            # A typed file name: show its folder with the file selected.
+            hints = [os.path.basename(path)]
+            path = os.path.dirname(path)
         if not current_tab.navigate_to(path, select_entries=hints or None, ensure_visible=True):
             self.show_status_message(f"“{path}” is not a folder that can be opened.")
             self.toolbar_path_navigator.set_path(current_tab.current_path)
@@ -1279,9 +1285,6 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Could Not Open File",
                                 f"“{os.path.basename(path)}” could not be opened with "
                                 f"{application.name}.\n\n{error}")
-
-    def on_default_application_changed(self, path, application):
-        """Kept for compatibility; the dialog applies the change itself."""
 
     def show_about(self):
         app = QApplication.instance()
@@ -1504,9 +1507,6 @@ class MainWindow(QMainWindow):
 
     def _on_task_added(self, task):
         self.transfer_panel.add_task(task)
-
-    def _maybe_hide_panel(self):
-        """Kept for compatibility: the panel hides itself when empty."""
 
     def _schedule_refresh(self, _path: str = ""):
         if not self._refresh_timer.isActive():

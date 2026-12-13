@@ -30,12 +30,17 @@ class PlacesButton(QToolButton):
         # Use InstantPopup so clicking anywhere opens the menu
         self.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.places_manager = PlacesManager()
-
+        self._menu = QMenu(self)
+        # Rebuild on every opening so bookmarks added here or in another
+        # file manager (GTK bookmarks, KDE places) show up immediately.
+        self._menu.aboutToShow.connect(self.refresh_places)
+        self.setMenu(self._menu)
         self.setup_menu()
 
     def setup_menu(self):
-        """Setup the places menu with XDG directories and bookmarks"""
-        menu = QMenu(self)
+        """(Re)fill the places menu with XDG directories and bookmarks."""
+        menu = self._menu
+        menu.clear()
 
         places = self.places_manager.get_all_places()
 
@@ -57,9 +62,8 @@ class PlacesButton(QToolButton):
                 if not icon.isNull():
                     action.setIcon(icon)
 
-            action.triggered.connect(lambda checked, p=place.path: self.place_selected.emit(p))
-
-        self.setMenu(menu)
+            action.setToolTip(place.path)
+            action.triggered.connect(lambda _checked=False, p=place.path: self.place_selected.emit(p))
 
     def refresh_places(self):
         """Refresh the places menu (useful after adding/removing bookmarks)"""
