@@ -128,7 +128,8 @@ tests/manual/            demo/investigation scripts, never collected by pytest
 ## Testing
 
 - Every change comes with tests: a bug fix gets a test that fails without
-  the fix. Unit tests in `tests/unit/`, multi-component workflows in
+  the fix. Cover edge cases and error conditions, not just the happy
+  path. Unit tests in `tests/unit/`, multi-component workflows in
   `tests/integration/`, both named `test_<feature>.py`. Manual scripts go
   in `tests/manual/` without a `test_` prefix.
 - Tests import from `src/` directly (`from core.file_operations import
