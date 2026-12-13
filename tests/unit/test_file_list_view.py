@@ -202,3 +202,13 @@ def test_drop_into_same_folder_is_ignored(view, folder, monkeypatch):
     ev = FakeEvent()
     view.dropEvent(ev)
     assert ev.ignored and not prompted and not emitted
+
+
+def test_emacs_jump_to_beginning_and_end(view):
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtTest import QTest
+    names = view.visible_names()
+    QTest.keyClick(view, ">", Qt.KeyboardModifier.AltModifier)
+    assert view.current_item_path().endswith(names[-1])
+    QTest.keyClick(view, "<", Qt.KeyboardModifier.AltModifier)
+    assert view.current_item_path().endswith(names[0])

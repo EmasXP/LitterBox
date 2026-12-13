@@ -95,9 +95,9 @@ python test_ui_changes.py         # UI behavior tests
 
 ### File Operations
 - All file system operations go through `FileOperations` class
-- Always return tuple of `(success: bool, result: str)` for error handling
+- Return `(success, message, ...)` tuples instead of raising; messages are shown to the user
 - Use `Path` objects internally, convert to strings for UI display
-- Support both `gio trash` and `trash-cli` for Linux desktop compatibility
+- Trash via Qt (`QFile.moveToTrash`, freedesktop Trash spec), falling back to `gio trash` and `trash-cli`
 
 ### UI Components
 - Use PyQt6 signal/slot pattern for component communication
