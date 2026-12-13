@@ -751,6 +751,13 @@ class FileListView(QTreeView):
         rows = sorted(sel.selectedRows(), key=lambda i: i.row())
         return [p for p in (self.path_for_index(i) for i in rows) if p]
 
+    def selected_entries(self) -> List[FileEntry]:
+        sel = self.selectionModel()
+        if not sel:
+            return []
+        rows = sorted(sel.selectedRows(), key=lambda i: i.row())
+        return [e for e in (self.entry_for_index(i) for i in rows) if e]
+
     def select_item_by_name(self, name, ensure_visible=True) -> bool:
         index = self.index_for_name(name)
         if not index.isValid():

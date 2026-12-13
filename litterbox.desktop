@@ -2,10 +2,13 @@
 Version=1.0
 Type=Application
 Name=LitterBox
-Comment=Opinionated file manager built with PyQt6
-Exec=/absolute/path/to/LitterBox/run.sh
-Icon=folder
+GenericName=File Manager
+Comment=Browse and manage your files
+Exec=/absolute/path/to/LitterBox/run.sh %U
+Icon=system-file-manager
 Terminal=false
-Categories=System;FileManager;
+Categories=Qt;System;FileTools;FileManager;
+Keywords=folder;manager;explore;disk;filesystem;
+MimeType=inode/directory;
 StartupNotify=true
 StartupWMClass=LitterBox

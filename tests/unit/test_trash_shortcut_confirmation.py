@@ -30,8 +30,8 @@ def test_trash_shortcut_confirmation_accept(qapp, tmp_path, monkeypatch):
     trashed = []
     def fake_move_to_trash(path):
         trashed.append(os.path.basename(path))
-        return True, ""
-    monkeypatch.setattr(FileOperations, "move_to_trash", fake_move_to_trash)
+        return True, "", None
+    monkeypatch.setattr(FileOperations, "trash_item", fake_move_to_trash)
 
     # Simulate user clicking Yes in confirmation dialog
     from PyQt6.QtWidgets import QMessageBox
@@ -55,8 +55,8 @@ def test_trash_shortcut_confirmation_cancel(qapp, tmp_path, monkeypatch):
     trashed = []
     def fake_move_to_trash(path):
         trashed.append(os.path.basename(path))
-        return True, ""
-    monkeypatch.setattr(FileOperations, "move_to_trash", fake_move_to_trash)
+        return True, "", None
+    monkeypatch.setattr(FileOperations, "trash_item", fake_move_to_trash)
 
     from PyQt6.QtWidgets import QMessageBox
     monkeypatch.setattr(QMessageBox, "exec", lambda self: QMessageBox.StandardButton.No)

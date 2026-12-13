@@ -59,7 +59,7 @@ def test_delete_shortcuts_trash_and_permanent(qapp, temp_dir):
     assert set(trashed_calls) == set(selected)
     assert deleted_calls == []
 
-    # Ctrl+Delete should emit delete_requested
+    # Ctrl+Delete (and Shift+Delete) should emit delete_requested
     QTest.keyClick(tab.file_list, Qt.Key.Key_Delete, Qt.KeyboardModifier.ControlModifier)  # type: ignore[arg-type]
     assert set(deleted_calls) == set(selected)
 
@@ -115,10 +115,10 @@ def test_context_menu_actions_have_shortcuts(qapp, temp_dir, monkeypatch):
     single_actions = captured_menus[-1].actions()
     # Verify shortcuts are assigned (right-aligned by style, not in text)
     assert any(a.text().startswith("Move to Trash") and not a.text().endswith("Del]") and a.shortcut().toString() for a in single_actions)
-    assert any(a.text().startswith("Delete") and a.shortcut().toString().lower().startswith("ctrl+del") for a in single_actions)
+    assert any(a.text().startswith("Delete") and a.shortcut().toString().lower().startswith("shift+del") for a in single_actions)
 
     # Map actions by text for easier lookup
-    actions_map = {a.text(): a for a in single_actions}
+    actions_map = {a.text().replace("&", ""): a for a in single_actions}
 
     # Open (Enter / Return)
     if "Open" in actions_map:
@@ -126,13 +126,13 @@ def test_context_menu_actions_have_shortcuts(qapp, temp_dir, monkeypatch):
         assert open_seq in ("Return", "Enter"), f"Unexpected Open shortcut: {open_seq}"
 
     # Open with... (Ctrl+Enter / Ctrl+Return)
-    if "Open with..." in actions_map:
-        ow_seq = actions_map["Open with..."].shortcut().toString()
+    if "Open With…" in actions_map:
+        ow_seq = actions_map["Open With…"].shortcut().toString()
         assert ow_seq in ("Ctrl+Return", "Ctrl+Enter"), f"Unexpected Open with shortcut: {ow_seq}"
 
     # Rename (F2)
-    if "Rename" in actions_map:
-        rename_seq = actions_map["Rename"].shortcut().toString()
+    if "Rename…" in actions_map:
+        rename_seq = actions_map["Rename…"].shortcut().toString()
         assert rename_seq == "F2", f"Unexpected Rename shortcut: {rename_seq}"
 
     # Copy, Cut, Paste
@@ -155,4 +155,4 @@ def test_context_menu_actions_have_shortcuts(qapp, temp_dir, monkeypatch):
     trash_actions = [a for a in multi_actions if a.text().startswith("Move to Trash")]
     delete_actions = [a for a in multi_actions if a.text().startswith("Delete")]
     assert trash_actions and all(a.shortcut().toString() != "" for a in trash_actions)
-    assert delete_actions and all(a.shortcut().toString().lower().startswith("ctrl+del") for a in delete_actions)
+    assert delete_actions and all(a.shortcut().toString().lower().startswith("shift+del") for a in delete_actions)

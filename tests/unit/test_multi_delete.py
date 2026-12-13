@@ -182,7 +182,7 @@ class TestMultipleSelectionTrash:
         assert os.path.exists(test_file)
 
         # Mock the trash operation to succeed
-        with patch.object(FileOperations, 'move_to_trash', return_value=(True, "")):
+        with patch.object(FileOperations, 'trash_item', return_value=(True, "", None)):
             file_tab.move_to_trash([test_file])
             qapp.processEvents()
 
@@ -198,7 +198,7 @@ class TestMultipleSelectionTrash:
             assert os.path.exists(f)
 
         # Mock the trash operation to succeed
-        with patch.object(FileOperations, 'move_to_trash', return_value=(True, "")):
+        with patch.object(FileOperations, 'trash_item', return_value=(True, "", None)):
             file_tab.move_to_trash(test_files)
             qapp.processEvents()
 
@@ -208,7 +208,7 @@ class TestMultipleSelectionTrash:
         assert os.path.exists(test_file)
 
         # Mock the trash operation to succeed
-        with patch.object(FileOperations, 'move_to_trash', return_value=(True, "")):
+        with patch.object(FileOperations, 'trash_item', return_value=(True, "", None)):
             file_tab.move_to_trash(test_file)
             qapp.processEvents()
 
@@ -238,16 +238,17 @@ class TestMultipleSelectionTrash:
         def mock_trash(path):
             call_count[0] += 1
             if call_count[0] == 2:
-                return (False, "Trash command not available")
-            return (True, "")
+                return (False, "Trash command not available", None)
+            return (True, "", None)
 
-        with patch.object(FileOperations, 'move_to_trash', side_effect=mock_trash):
+        with patch.object(FileOperations, 'trash_item', side_effect=mock_trash):
             file_tab.move_to_trash(test_files)
             qapp.processEvents()
 
         # Verify warning was shown for failed file
         assert len(warning_shown) > 0
-        assert "Trash Failed" in str(warning_shown[0])
+        assert "Could Not Move to Trash" in str(warning_shown[0])
+        assert "Trash command not available" in str(warning_shown[0])
 
 
 class TestContextMenuWithMultipleSelection:
@@ -282,80 +283,29 @@ class TestContextMenuWithMultipleSelection:
             # Verify menu was created
             assert len(menu_created) > 0
 
+    def _menu_texts(self, file_tab, path, monkeypatch):
+        from PyQt6.QtCore import QPoint
+        from PyQt6.QtWidgets import QMenu
+        shown = []
+        monkeypatch.setattr(QMenu, 'exec', lambda self, *a, **k: shown.append(
+            [(act.text().replace("&", ""), act.isEnabled()) for act in self.actions()]))
+        file_tab.show_context_menu(path, QPoint(0, 0))
+        assert shown, "menu was not shown"
+        return shown[-1]
+
     def test_context_menu_shows_count_for_multiple_items(self, file_tab, temp_test_dir, qapp, monkeypatch):
-        """Test that context menu shows item count for multiple selections"""
-        test_files = [
-            os.path.join(temp_test_dir, 'file1.txt'),
-            os.path.join(temp_test_dir, 'file2.txt'),
-            os.path.join(temp_test_dir, 'file3.txt'),
-        ]
-
-        # Mock get_selected_items to return multiple items
+        """Trash and Delete say how many items they act on."""
+        test_files = [os.path.join(temp_test_dir, f'file{i}.txt') for i in (1, 2, 3)]
         with patch.object(file_tab.file_list, 'get_selected_items', return_value=test_files):
-            from PyQt6.QtCore import QPoint
-            from PyQt6.QtWidgets import QMenu
-
-            # Track menu action texts
-            action_texts = []
-            original_add_action = QMenu.addAction
-
-            def mock_add_action(self, *args, **kwargs):
-                action = original_add_action(self, *args, **kwargs)
-                if args:
-                    action_texts.append(args[0])
-                return action
-
-            monkeypatch.setattr(QMenu, 'addAction', mock_add_action)
-
-            # Mock menu.exec to prevent blocking
-            def mock_exec(self, *args, **kwargs):
-                return None
-
-            monkeypatch.setattr(QMenu, 'exec', mock_exec)
-
-            # Show context menu
-            file_tab.show_context_menu(test_files[0], QPoint(0, 0))
-
-            # Verify count appears in menu text
-            assert any("(3 items)" in text for text in action_texts), \
-                f"Expected '(3 items)' in menu, got: {action_texts}"
+            texts = [t for t, _ in self._menu_texts(file_tab, test_files[0], monkeypatch)]
+        assert "Move to Trash (3 items)" in texts
+        assert "Delete (3 items)" in texts
 
     def test_context_menu_disables_rename_for_multiple(self, file_tab, temp_test_dir, qapp, monkeypatch):
-        """Test that rename is disabled for multiple selections"""
-        test_files = [
-            os.path.join(temp_test_dir, 'file1.txt'),
-            os.path.join(temp_test_dir, 'file2.txt'),
-        ]
-
-        # Mock get_selected_items to return multiple items
+        """Rename and Open With are disabled for multiple selections."""
+        test_files = [os.path.join(temp_test_dir, f'file{i}.txt') for i in (1, 2)]
         with patch.object(file_tab.file_list, 'get_selected_items', return_value=test_files):
-            from PyQt6.QtCore import QPoint
-            from PyQt6.QtWidgets import QMenu
-
-            # Track rename actions
-            rename_actions = []
-            original_add_action = QMenu.addAction
-
-            def mock_add_action(self, *args, **kwargs):
-                action = original_add_action(self, *args, **kwargs)
-                if args and "Rename" in args[0]:
-                    rename_actions.append(action)
-                return action
-
-            monkeypatch.setattr(QMenu, 'addAction', mock_add_action)
-
-            # Mock menu.exec to prevent blocking
-            def mock_exec(self, *args, **kwargs):
-                # Check the enabled state here, after the menu is fully built
-                if rename_actions:
-                    assert not rename_actions[0].isEnabled(), \
-                        "Rename action should be disabled for multiple selections"
-                return None
-
-            monkeypatch.setattr(QMenu, 'exec', mock_exec)
-
-            # Show context menu
-            file_tab.show_context_menu(test_files[0], QPoint(0, 0))
-
-            # Verify rename action was created
-            assert len(rename_actions) > 0, "Rename action was not created"
+            entries = dict(self._menu_texts(file_tab, test_files[0], monkeypatch))
+        assert entries["Rename…"] is False
+        assert entries["Open With…"] is False
+        assert entries["Copy"] is True

@@ -1,92 +1,166 @@
-"""Panel showing active transfers."""
-from PyQt6.QtWidgets import QWidget, QVBoxLayout, QFrame, QHBoxLayout, QLabel, QProgressBar, QPushButton, QSizePolicy
-from PyQt6.QtCore import QTimer
-from core.file_transfer import FileTransferTask
+"""Panel at the bottom of the window listing running file transfers.
+
+Each row says what is happening ("Copying 3 items to “Documents”"), shows
+progress, speed and time left, and can be cancelled. Successful transfers
+disappear after a moment; failed ones stay until dismissed, with a button
+to see which items failed and why.
+"""
 import time
+
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QIcon
+from PyQt6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QMessageBox,
+                             QProgressBar, QSizePolicy, QToolButton,
+                             QVBoxLayout, QWidget)
+
+from core.file_operations import FileOperations
+
+_DONE_LINGER_MS = 2500
+_CANCELLED_LINGER_MS = 1200
+
+
+def _format_duration(seconds: float) -> str:
+    seconds = int(seconds)
+    if seconds >= 3600:
+        return f"{seconds // 3600} h {(seconds % 3600) // 60} min"
+    if seconds >= 60:
+        return f"{seconds // 60} min {seconds % 60} s"
+    return f"{seconds} s"
 
 
 class TransferWidget(QFrame):
-    def __init__(self, task: FileTransferTask, parent=None):
+    dismissed = pyqtSignal(object)
+
+    def __init__(self, task, parent=None):
         super().__init__(parent)
         self.task = task
-        self._init()
-
-    def _init(self):
-        self.setFrameStyle(QFrame.Shape.StyledPanel | QFrame.Shadow.Sunken)
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(6, 4, 6, 4)
-        self.label = QLabel("Preparing...")
-        self.progress = QProgressBar()
-        self.progress.setRange(0, 100)
-        self.btn_cancel = QPushButton("Cancel")
-        self.btn_cancel.setFixedWidth(70)
-        layout.addWidget(self.label, 2)
-        layout.addWidget(self.progress, 5)
-        layout.addWidget(self.btn_cancel, 0)
-        self.btn_cancel.clicked.connect(self.task.cancel)
-        self.task.progress_changed.connect(self._on_progress)
-        self.task.finished.connect(self._on_finished)
         self._start_time = time.monotonic()
+        self._speed = 0.0
         self._last_time = self._start_time
         self._last_done = 0
+        self._build()
+        task.progress_changed.connect(self._on_progress)
+        task.finished.connect(self._on_finished)
+
+    def _build(self):
+        self.setFrameStyle(QFrame.Shape.StyledPanel | QFrame.Shadow.Sunken)
+        outer = self._outer = QHBoxLayout(self)
+        outer.setContentsMargins(8, 4, 4, 4)
+
+        text_box = QVBoxLayout()
+        text_box.setSpacing(0)
+        self.title = QLabel(getattr(self.task, "description", "") or "Transferring files")
+        self.title.setTextFormat(Qt.TextFormat.PlainText)
+        self.label = QLabel("Preparing…")
+        self.label.setStyleSheet("color: palette(placeholder-text);")
+        text_box.addWidget(self.title)
+        text_box.addWidget(self.label)
+        outer.addLayout(text_box, 3)
+
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 0)  # busy until the total size is known
+        self.progress.setTextVisible(False)
+        outer.addWidget(self.progress, 4)
+
+        self.btn_details = QToolButton()
+        self.btn_details.setText("Details")
+        self.btn_details.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.btn_details.clicked.connect(self._show_details)
+        self.btn_details.hide()
+        outer.addWidget(self.btn_details)
+
+        self.btn_cancel = QToolButton()
+        self.btn_cancel.setIcon(QIcon.fromTheme("process-stop", QIcon.fromTheme("dialog-cancel")))
+        self.btn_cancel.setText("Cancel")
+        self.btn_cancel.setToolTip("Cancel")
+        self.btn_cancel.setAccessibleName("Cancel transfer")
+        self.btn_cancel.clicked.connect(self.task.cancel)
+        outer.addWidget(self.btn_cancel)
 
     def _on_progress(self, done, total):
-        pct = int(done * 100 / total) if total else 0
-        self.progress.setValue(pct)
+        if total:
+            self.progress.setRange(0, 1000)
+            self.progress.setValue(int(done * 1000 / total))
         now = time.monotonic()
-        delta_bytes = done - self._last_done
-        delta_time = max(1e-6, now - self._last_time)
-        speed = delta_bytes / delta_time  # bytes per second (instant)
-        self._last_time = now
-        self._last_done = done
-        avg_speed = done / max(1e-6, now - self._start_time)
-        remaining = ''
-        if speed > 0 and done < total:
-            eta_sec = int((total - done) / max(speed, 1))
-            if eta_sec > 3600:
-                remaining = f"ETA {eta_sec // 3600}h {(eta_sec % 3600)//60}m"
-            elif eta_sec > 60:
-                remaining = f"ETA {eta_sec // 60}m {eta_sec % 60}s"
+        dt = now - self._last_time
+        if dt >= 0.5:
+            instant = (done - self._last_done) / dt
+            # Smooth the speed so the time estimate does not jump around.
+            self._speed = instant if not self._speed else 0.7 * self._speed + 0.3 * instant
+            self._last_time, self._last_done = now, done
+        parts = [f"{FileOperations.format_size(done)} of {FileOperations.format_size(total)}"]
+        if self._speed > 0:
+            parts.append(f"{FileOperations.format_size(int(self._speed))}/s")
+            if total and done < total:
+                parts.append(f"{_format_duration((total - done) / self._speed)} left")
+        self.label.setText(" — ".join(parts))
+
+    def _on_finished(self, success, message):
+        self.btn_cancel.hide()
+        if success:
+            self.progress.setRange(0, 1)
+            self.progress.setValue(1)
+            self.label.setText("Done")
+            QTimer.singleShot(_DONE_LINGER_MS, self._dismiss)
+        elif message == "Cancelled":
+            self.label.setText("Cancelled")
+            QTimer.singleShot(_CANCELLED_LINGER_MS, self._dismiss)
+        else:
+            errors = list(getattr(self.task, "errors", []) or [])
+            self.progress.hide()
+            if len(errors) > 1:
+                self.label.setText(f"{len(errors)} items could not be transferred")
             else:
-                remaining = f"ETA {eta_sec}s"
+                self.label.setText((errors[0] if errors else message) or "Failed")
+            self.label.setStyleSheet("")
+            self.btn_details.setVisible(len(errors) > 1)
+            close = QToolButton()
+            close.setIcon(QIcon.fromTheme("window-close", QIcon.fromTheme("dialog-close")))
+            close.setToolTip("Dismiss")
+            close.setAccessibleName("Dismiss")
+            close.clicked.connect(self._dismiss)
+            self._outer.addWidget(close)
 
-        def fmt(bps: float):
-            units = ["B/s", "KB/s", "MB/s", "GB/s"]
-            v = float(bps)
-            for u in units:
-                if v < 1024 or u == units[-1]:
-                    return f"{v:.1f} {u}"
-                v /= 1024
-            return f"{v:.1f} B/s"
+    def _show_details(self):
+        errors = list(getattr(self.task, "errors", []) or [])
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("Transfer Problems")
+        box.setText(f"{len(errors)} items could not be transferred.")
+        box.setDetailedText("\n".join(errors))
+        box.exec()
 
-        speed_str = fmt(speed)
-        avg_str = fmt(avg_speed)
-        parts = [f"{pct}%", f"{len(self.task.sources)} item(s)", speed_str, remaining]
-        if remaining:
-            parts.append(f"avg {avg_str}")
-        self.label.setText(" • ".join([p for p in parts if p]))
-
-    def _on_finished(self, success, error):
-        self.btn_cancel.setEnabled(False)
-        self.label.setText("Completed" if success else (error or "Failed"))
+    def _dismiss(self):
+        self.dismissed.emit(self)
 
 
 class TransferPanel(QWidget):
+    emptied = pyqtSignal()
+
     def __init__(self, parent=None):
         super().__init__(parent)
-        layout = QVBoxLayout(self)
+        layout = self._layout = QVBoxLayout(self)
         layout.setContentsMargins(4, 4, 4, 4)
         layout.setSpacing(4)
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+        self._rows = []
 
-    def add_task(self, task: FileTransferTask):
-        tw = TransferWidget(task, self)
-        self.layout().addWidget(tw)
-        task.finished.connect(lambda *_: self._cleanup_later(tw))
+    def add_task(self, task):
+        row = TransferWidget(task, self)
+        row.dismissed.connect(self._remove)
+        self._rows.append(row)
+        self._layout.addWidget(row)
+        self.setVisible(True)
+        return row
 
-    def _cleanup_later(self, tw: TransferWidget):
-        QTimer.singleShot(3000, lambda: self._remove(tw))
+    def rows(self):
+        return list(self._rows)
 
-    def _remove(self, tw: TransferWidget):
-        tw.setParent(None)
-        tw.deleteLater()
+    def _remove(self, row):
+        if row in self._rows:
+            self._rows.remove(row)
+            row.setParent(None)
+            row.deleteLater()
+        if not self._rows:
+            self.setVisible(False)
+            self.emptied.emit()

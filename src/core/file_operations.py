@@ -307,9 +307,29 @@ class FileOperations:
         try:
             from PyQt6.QtCore import QFile
             ok, location = QFile.moveToTrash(str(path))
+            if not ok and FileOperations._ensure_home_trash():
+                # Qt does not create a missing $XDG_DATA_HOME (fresh
+                # accounts); the spec says the trash must then be created.
+                ok, location = QFile.moveToTrash(str(path))
         except Exception:
             return None
         return location if ok and location else None
+
+    @staticmethod
+    def _ensure_home_trash() -> bool:
+        """Create $XDG_DATA_HOME/Trash/{files,info}; True if anything was created."""
+        data_home = os.environ.get('XDG_DATA_HOME') or os.path.join(os.path.expanduser('~'), '.local', 'share')
+        trash = os.path.join(data_home, 'Trash')
+        created = False
+        for sub in ('files', 'info'):
+            target = os.path.join(trash, sub)
+            if not os.path.isdir(target):
+                try:
+                    os.makedirs(target, mode=0o700, exist_ok=True)
+                    created = True
+                except OSError:
+                    return False
+        return created
 
     @staticmethod
     def _trash_with_cli(path) -> Tuple[bool, str]:

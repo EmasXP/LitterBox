@@ -880,20 +880,28 @@ class FileTransferManager(QObject):
         """
         return check_infinite_recursion(sources, destination_dir)
 
-    def _register(self, task):
+    def _register(self, task, autostart: bool = True):
         self._tasks.append(task)
         task.finished.connect(lambda *_: self._tasks.remove(task) if task in self._tasks else None)
         self.task_added.emit(task)
-        task.start()
+        if autostart:
+            task.start()
         return task
 
     def start_transfer(self, sources: List[str], destination_dir: str, move: bool,
-                       conflict_callback=None) -> FileTransferTask:
-        return self._register(FileTransferTask(sources, destination_dir, move, conflict_callback))
+                       conflict_callback=None, autostart: bool = True) -> FileTransferTask:
+        """Create and (by default) start a copy/move.
+
+        Pass ``autostart=False`` to connect to the task's signals first and
+        then call ``task.start()``; otherwise a quick transfer can finish
+        before the caller has connected to ``finished``.
+        """
+        return self._register(FileTransferTask(sources, destination_dir, move, conflict_callback),
+                              autostart)
 
     def start_download(self, urls: List[str], destination_dir: str,
-                       conflict_callback=None) -> DownloadTask:
-        return self._register(DownloadTask(urls, destination_dir, conflict_callback))
+                       conflict_callback=None, autostart: bool = True) -> DownloadTask:
+        return self._register(DownloadTask(urls, destination_dir, conflict_callback), autostart)
 
     def active_tasks(self):
         return list(self._tasks)

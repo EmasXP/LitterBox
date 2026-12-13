@@ -196,3 +196,18 @@ def test_info_includes_full_mode(tmp_path):
     d.chmod(0o2775)
     info = FileOperations.get_file_info(str(d))
     assert info["mode"] & stat.S_ISGID
+
+
+def test_trash_creates_missing_home_trash(tmp_path, monkeypatch):
+    """A fresh account has no ~/.local/share; trashing must still report
+    where the item went (needed for undo)."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    f = tmp_path / "doomed.txt"
+    f.write_text("x")
+    ok, _msg, location = FileOperations.trash_item(str(f))
+    assert ok and location and os.path.exists(location)
+    ok, _msg = FileOperations.restore_from_trash(str(f), location)
+    assert ok and f.read_text() == "x"
