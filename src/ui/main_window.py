@@ -171,6 +171,10 @@ class FileTab(QWidget):
             self.current_path = str(path_obj.resolve())
             # Clear the default app cache when changing directories
             self._default_app_cache.clear()
+            # Clear and hide filter before loading the new directory so the proxy
+            # model has no active filter when refresh() selects the first item.
+            if self.filter_bar.isVisible():
+                self.filter_bar.hide_filter()
             if select_entries:
                 self.file_list.prepare_selection(select_entries, ensure_visible=ensure_visible)
             else:
@@ -185,9 +189,6 @@ class FileTab(QWidget):
                 self._dir_watcher.addPath(self.current_path)
             except Exception:
                 pass
-            # Clear and hide filter when navigating to a new directory
-            if self.filter_bar.isVisible():
-                self.filter_bar.hide_filter()
             # Emit signal for tab title update and toolbar path update
             self.path_changed.emit(self.current_path)
             # Ensure file list has focus for keyboard navigation

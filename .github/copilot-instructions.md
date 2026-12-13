@@ -141,3 +141,7 @@ When a user asks you to implement something, proactively say:
 - "Let me verify this works by running the tests"
 
 Don't wait to be asked - testing is part of the implementation process.
+
+### Virtual environment
+
+Use the virtual environment located in `.venv/` for development.

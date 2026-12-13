@@ -169,6 +169,7 @@ class FileListView(QTreeView):
         self._drag_payload = None  # type: Optional[DropPayload]
         self._pending_selection_names: List[str] = []
         self._pending_selection_ensure_visible = True
+        self._navigating_new_path = False  # True when set_path changes the directory
 
         # Load sort preferences from settings
         from utils.settings import Settings
@@ -699,19 +700,24 @@ class FileListView(QTreeView):
 
     def set_path(self, path):
         """Set the current directory path and refresh"""
+        self._navigating_new_path = (path != self.current_path)
         self.current_path = path
         self.refresh()
 
     def refresh(self):
         """Refresh the file listing preserving selection and scroll position."""
         had_focus = self.hasFocus()
+        # Detect whether we are loading a brand-new directory or refreshing in place.
+        is_new_path = self._navigating_new_path
+        self._navigating_new_path = False  # consume the flag
         # Capture current vertical scroll position & selected paths
         vbar = self.verticalScrollBar() if hasattr(self, 'verticalScrollBar') else None
         has_pending_selection = bool(self._pending_selection_names)
-        prev_scroll = vbar.value() if vbar and not has_pending_selection else 0
-        prev_selected = set(self.get_selected_items()) if not has_pending_selection else set()
+        # When entering a new directory, always start at the top with nothing pre-selected.
+        prev_scroll = vbar.value() if (vbar and not has_pending_selection and not is_new_path) else 0
+        prev_selected = set(self.get_selected_items()) if (not has_pending_selection and not is_new_path) else set()
         current_index_path = None
-        if not has_pending_selection and self.currentIndex().isValid():
+        if not has_pending_selection and not is_new_path and self.currentIndex().isValid():
             # Capture current item path for focused restoration preference
             src_idx = self.proxy_model.mapToSource(self.currentIndex())
             if src_idx.isValid():
@@ -798,9 +804,16 @@ class FileListView(QTreeView):
                 if preferred_index:
                     self.setCurrentIndex(preferred_index)
 
-        # If nothing selected after restore attempt, fallback to first
+        # If nothing selected after restore attempt, fallback to first.
+        # For new-path navigations, always force the first proxy row to be current so
+        # the sort order (not insertion order) determines which item appears highlighted.
         if not pending_applied:
-            self.select_first_item_if_none_selected()
+            if is_new_path and self.proxy_model.rowCount() > 0:
+                first_index = self.proxy_model.index(0, 0)
+                if first_index.isValid():
+                    self.setCurrentIndex(first_index)
+            else:
+                self.select_first_item_if_none_selected()
         if pending_applied and pending_need_visible:
             QTimer.singleShot(0, self.ensure_current_selection_visible)
 
@@ -810,8 +823,9 @@ class FileListView(QTreeView):
         else:
             self.restore_column_widths()
 
-        # Defer scroll restoration until layout settles
-        if not has_pending_selection:
+        # Defer scroll restoration until layout settles.
+        # Skip restoration when entering a new directory — always start at the top.
+        if not has_pending_selection and not is_new_path:
             def _restore_scroll():
                 try:
                     if vbar and not sip.isdeleted(vbar) and not sip.isdeleted(self):
