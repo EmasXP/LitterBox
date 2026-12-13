@@ -21,12 +21,9 @@ def _populate_demo_tree(root: Path) -> None:
 
 
 def _current_item_name(tab: FileTab) -> str:
-    index = tab.file_list.currentIndex()
-    assert index.isValid(), "Expected an item to be selected"
-    src_idx = tab.file_list.proxy_model.mapToSource(index)
-    item = tab.file_list.source_model.item(src_idx.row(), 0)
-    assert item is not None, "Selected item missing from source model"
-    return item.text()
+    path = tab.file_list.current_item_path()
+    assert path, "Expected an item to be selected"
+    return os.path.basename(path)
 
 
 def test_navigate_to_parent_preselects_previous_folder(qapp):

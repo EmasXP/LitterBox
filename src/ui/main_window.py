@@ -17,6 +17,7 @@ from ui.file_list_view import FileListView
 from core.file_operations import FileOperations
 from utils.settings import Settings
 from core.clipboard_manager import ClipboardManager
+from core.application_manager import get_application_manager
 from core.file_transfer import FileTransferManager, ConflictDecision, suggest_rename
 from ui.rename_dialog import get_rename
 from ui.style import (
@@ -99,22 +100,21 @@ class FileTab(QWidget):
     def __init__(self, initial_path=None, parent=None):
         super().__init__(parent)
         self.current_path = initial_path or str(Path.home())
-        # Unique watch id (use object id to avoid collisions) for FileWatcherManager
-        self._watch_id = f"tab-{id(self)}"
-        # Qt native watcher (more reliable on some systems than watchdog alone)
+        # inotify-based change notification for the shown folder.
         self._dir_watcher = QFileSystemWatcher(self)
         self._dir_watcher.directoryChanged.connect(self._on_directory_changed)
-        # Debounce timer for refresh
+        # Coalesce bursts of change events into one refresh.
         self._watch_refresh_timer = QTimer(self)
         self._watch_refresh_timer.setSingleShot(True)
         self._watch_refresh_timer.setInterval(250)
         self._watch_refresh_timer.timeout.connect(self._on_debounced_refresh)
-        # Periodic polling fallback (in case native events miss something)
+        # Fallback for file systems without change notification (NFS, SMB,
+        # FUSE): compare the folder's own stat every few seconds. Runs only
+        # while the tab is visible and costs one stat() call.
         self._poll_timer = QTimer(self)
-        self._poll_timer.setInterval(2000)  # 2s lightweight polling
+        self._poll_timer.setInterval(2000)
         self._poll_timer.timeout.connect(self._poll_refresh_if_needed)
-        self._poll_timer.start()
-        self._last_snapshot = set()
+        self._dir_signature = None
         # Cache for default application names (cleared on directory change)
         self._default_app_cache: Dict[str, Optional[str]] = {}
 
@@ -181,55 +181,79 @@ class FileTab(QWidget):
                 # Reset pending state to avoid stale selections when navigating normally
                 self.file_list.prepare_selection([], ensure_visible=True)
             self.file_list.set_path(self.current_path)
-            # Update QFileSystemWatcher path list (single path per tab)
-            try:
-                existing_paths = self._dir_watcher.directories()
-                if existing_paths:
-                    self._dir_watcher.removePaths(existing_paths)
-                self._dir_watcher.addPath(self.current_path)
-            except Exception:
-                pass
+            self._watch_current_path()
             # Emit signal for tab title update and toolbar path update
             self.path_changed.emit(self.current_path)
             # Ensure file list has focus for keyboard navigation
             self.file_list.setFocus()
-            # Record snapshot after navigation
-            self._update_snapshot()
+
+    # ---- Change detection ----
+    def _watch_current_path(self):
+        existing = self._dir_watcher.directories()
+        if existing:
+            self._dir_watcher.removePaths(existing)
+        if self.current_path:
+            self._dir_watcher.addPath(self.current_path)
+        self._dir_signature = self._read_dir_signature()
+
+    def _read_dir_signature(self):
+        try:
+            st = os.stat(self.current_path)
+        except OSError:
+            return None
+        return (st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_nlink)
+
+    def refresh(self):
+        """Re-read the current folder (incremental; keeps selection)."""
+        if self.current_path and not os.path.isdir(self.current_path):
+            self._recover_from_missing_folder()
+            return
+        self.file_list.refresh()
+        self._dir_signature = self._read_dir_signature()
+
+    def _recover_from_missing_folder(self):
+        """The shown folder was deleted or unmounted: go to the nearest parent."""
+        missing = self.current_path
+        parent = os.path.dirname(missing.rstrip(os.sep)) or os.sep
+        while parent != os.sep and not os.path.isdir(parent):
+            parent = os.path.dirname(parent) or os.sep
+        self.navigate_to(parent)
+        main_window: Any = self.window()
+        if main_window is not None and hasattr(main_window, 'show_status_message'):
+            main_window.show_status_message(
+                f"“{os.path.basename(missing) or missing}” no longer exists.")
 
     def _on_debounced_refresh(self):
-        """Execute a refresh after debounce interval and update snapshot."""
-        self.file_list.refresh()
-        self._update_snapshot()
+        self.refresh()
 
-    def _on_directory_changed(self, changed_path):
-        """Handle directory change events (debounced)."""
-        # Restart debounce timer unconditionally for reliability
+    def _on_directory_changed(self, _changed_path):
         self._watch_refresh_timer.start()
-        # Snapshot will be updated inside the debounced refresh handler
 
     def _poll_refresh_if_needed(self):
-        """Periodic fallback to detect missed changes by comparing snapshots."""
         if not self.current_path:
             return
-        try:
-            from core.file_operations import FileOperations
-            entries = FileOperations.list_directory(self.current_path)
-            names = {e['name'] for e in entries}
-            if names != self._last_snapshot:
-                # Something changed that we didn't catch; refresh immediately
-                self.file_list.refresh()
-                self._last_snapshot = names
-        except Exception:
-            pass
+        signature = self._read_dir_signature()
+        if signature != self._dir_signature:
+            self.refresh()
 
-    def _update_snapshot(self):
-        try:
-            from core.file_operations import FileOperations
-            if self.current_path:
-                entries = FileOperations.list_directory(self.current_path)
-                self._last_snapshot = {e['name'] for e in entries}
-        except Exception:
-            pass
+    def showEvent(self, a0):  # type: ignore[override]
+        super().showEvent(a0)
+        self._poll_timer.start()
+        # Catch up on anything that happened while the tab was hidden.
+        if self._read_dir_signature() != self._dir_signature:
+            self._watch_refresh_timer.start()
+
+    def hideEvent(self, a0):  # type: ignore[override]
+        super().hideEvent(a0)
+        self._poll_timer.stop()
+
+    def shutdown(self):
+        """Stop timers and watchers; call before the tab is destroyed."""
+        self._poll_timer.stop()
+        self._watch_refresh_timer.stop()
+        existing = self._dir_watcher.directories()
+        if existing:
+            self._dir_watcher.removePaths(existing)
 
     def on_item_activated(self, path, is_directory):
         """Handle item activation (double-click or enter)"""
@@ -260,9 +284,7 @@ class FileTab(QWidget):
         # Compute and cache the result
         app_name = None
         try:
-            from core.application_manager import ApplicationManager
-            app_manager = ApplicationManager()
-            default_app = app_manager.get_default_application(path)
+            default_app = get_application_manager().get_default_application(path)
             if default_app:
                 app_name = default_app.name
         except Exception:
@@ -540,8 +562,7 @@ class FileTab(QWidget):
             if not success:
                 QMessageBox.warning(self, "Rename Failed", f"Could not rename item:\n{result}")
             else:
-                self.file_list.refresh()
-                self._update_snapshot()
+                self.refresh()
 
     def move_to_trash(self, paths):
         """Move item(s) to trash"""
@@ -565,8 +586,7 @@ class FileTab(QWidget):
             QMessageBox.warning(self, "Trash Failed", error_msg)
 
         # Always refresh, even if some items failed
-        self.file_list.refresh()
-        self._update_snapshot()
+        self.refresh()
 
     def _handle_trash_shortcut(self, paths):
         """Wrapper for Delete key shortcut that asks for confirmation before trashing.
@@ -665,122 +685,66 @@ class FileTab(QWidget):
                 QMessageBox.warning(self, "Delete Failed", error_msg)
 
             # Always refresh, even if some items failed
-            self.file_list.refresh()
-            self._update_snapshot()
+            self.refresh()
 
     # Removed show_properties & show_open_with_dialog from FileTab; these live on MainWindow
 
     # open_with_application and on_default_application_changed now live on MainWindow
 
     def apply_filter(self, filter_text):
-        """Apply filter to file list"""
+        """Show only entries whose name contains ``filter_text``."""
         if not filter_text:
             self.clear_filter()
             return
-
-        # Store current selection before applying filter
-        current_selection = self.file_list.get_selected_items()
-        current_index_path = None
-        if self.file_list.currentIndex().isValid():
-            src_idx = self.file_list.proxy_model.mapToSource(self.file_list.currentIndex())
-            if src_idx.isValid():
-                item = self.file_list.source_model.item(src_idx.row(), 0)
-                if item:
-                    current_index_path = item.data(Qt.ItemDataRole.UserRole)
-
-        # Apply filter through the proxy model using regex for partial matching
-        from PyQt6.QtCore import QRegularExpression
-        regex = QRegularExpression(filter_text, QRegularExpression.PatternOption.CaseInsensitiveOption)
-        self.file_list.proxy_model.setFilterRegularExpression(regex)
-
-        # Try to restore selection, preserving current selection if possible
-        selection_restored = False
-        if self.file_list.proxy_model.rowCount() > 0:
-            # Try to restore current index first
-            if current_index_path:
-                for row in range(self.file_list.proxy_model.rowCount()):
-                    proxy_index = self.file_list.proxy_model.index(row, 0)
-                    if proxy_index.isValid():
-                        src_index = self.file_list.proxy_model.mapToSource(proxy_index)
-                        if src_index.isValid():
-                            item = self.file_list.source_model.item(src_index.row(), 0)
-                            if item and item.data(Qt.ItemDataRole.UserRole) == current_index_path:
-                                self.file_list.setCurrentIndex(proxy_index)
-                                self.file_list.scrollTo(proxy_index, QAbstractItemView.ScrollHint.EnsureVisible)
-                                selection_restored = True
-                                break
-
-            # If current index wasn't found, try to restore any previous selection
-            if not selection_restored and current_selection:
-                for row in range(self.file_list.proxy_model.rowCount()):
-                    proxy_index = self.file_list.proxy_model.index(row, 0)
-                    if proxy_index.isValid():
-                        src_index = self.file_list.proxy_model.mapToSource(proxy_index)
-                        if src_index.isValid():
-                            item = self.file_list.source_model.item(src_index.row(), 0)
-                            if item and item.data(Qt.ItemDataRole.UserRole) in current_selection:
-                                self.file_list.setCurrentIndex(proxy_index)
-                                self.file_list.scrollTo(proxy_index, QAbstractItemView.ScrollHint.EnsureVisible)
-                                selection_restored = True
-                                break
-
-            # If no previous selection could be restored, select first visible item
-            if not selection_restored:
-                first_index = self.file_list.proxy_model.index(0, 0)
-                if first_index.isValid():
-                    self.file_list.setCurrentIndex(first_index)
+        fl = self.file_list
+        previous = fl.current_item_path()
+        selected = fl.get_selected_items()
+        fl.set_filter_text(filter_text)
+        # Keep the current item if it still matches, else the first
+        # still-visible selected item, else the first match.
+        current = fl.current_item_path()
+        if current and current == previous:
+            fl.ensure_current_selection_visible()
+            return
+        for path in selected:
+            if fl.select_item_by_name(os.path.basename(path)):
+                return
+        first = fl.proxy_model.index(0, 0)
+        if first.isValid():
+            fl.setCurrentIndex(first)
 
     def clear_filter(self):
-        """Clear the filter"""
-        # Clear filter on the proxy model
-        from PyQt6.QtCore import QRegularExpression
-        self.file_list.proxy_model.setFilterRegularExpression(QRegularExpression(""))
-
-        # Select first item if none selected, or ensure current selection is visible
-        current_index = self.file_list.currentIndex()
-        if current_index.isValid():
-            # Ensure the current selection is visible after filter is cleared
+        """Remove the filter, keeping the current item."""
+        self.file_list.set_filter_text("")
+        if self.file_list.currentIndex().isValid():
             self.file_list.ensure_current_selection_visible()
         else:
-            # No selection, so select first item
             self.file_list.select_first_item_if_none_selected()
-
-        # Return focus to file list for keyboard navigation
         self.file_list.setFocus()
 
     def handle_filter_navigation(self, direction):
-        """Handle navigation while filter is active"""
-        current_index = self.file_list.currentIndex()
-        if not current_index.isValid():
+        """Move the current item while typing in the filter bar."""
+        current = self.file_list.currentIndex()
+        if not current.isValid():
+            self.file_list.select_first_item_if_none_selected()
             return
-
-        if direction == 'up':
-            # Move to previous item
-            if current_index.row() > 0:
-                new_index = self.file_list.proxy_model.index(current_index.row() - 1, 0)
-                if new_index.isValid():
-                    self.file_list.setCurrentIndex(new_index)
-        elif direction == 'down':
-            # Move to next item
-            if current_index.row() < self.file_list.proxy_model.rowCount() - 1:
-                new_index = self.file_list.proxy_model.index(current_index.row() + 1, 0)
-                if new_index.isValid():
-                    self.file_list.setCurrentIndex(new_index)
+        step = {'up': -1, 'down': 1}.get(direction)
+        if step is None:
+            return
+        row = current.row() + step
+        if 0 <= row < self.file_list.proxy_model.rowCount():
+            index = self.file_list.proxy_model.index(row, 0)
+            self.file_list.setCurrentIndex(index)
+            self.file_list.scrollTo(index)
 
     def activate_current_item(self):
-        """Activate the currently selected item from filter"""
-        current_index = self.file_list.currentIndex()
-        if current_index.isValid():
-            # Map to source model to get data
-            source_index = self.file_list.proxy_model.mapToSource(current_index)
-            if source_index.isValid():
-                name_item = self.file_list.source_model.item(source_index.row(), 0)
-                if name_item:
-                    is_directory = name_item.data(Qt.ItemDataRole.UserRole + 1)
-                    self.file_list.on_item_double_clicked(current_index)
-                    # Only hide filter if navigating to a directory
-                    if is_directory:
-                        self.filter_bar.hide_filter()
+        """Open the current item (Enter in the filter bar)."""
+        entry = self.file_list.entry_for_index(self.file_list.currentIndex())
+        if entry is None:
+            return
+        if entry.is_dir:
+            self.filter_bar.hide_filter()
+        self.on_item_activated(entry.path, entry.is_dir)
 
     def _on_file_list_escape(self):
         """Handle Esc pressed while file list has focus.
@@ -814,8 +778,7 @@ class FileTab(QWidget):
             if not success:
                 QMessageBox.warning(self, "Create Folder Failed", f"Could not create folder:\n{result}")
             else:
-                self.file_list.refresh()
-                self._update_snapshot()
+                self.refresh()
                 self.file_list.select_item_by_name(name)
 
     def create_new_file(self):
@@ -826,8 +789,7 @@ class FileTab(QWidget):
             if not success:
                 QMessageBox.warning(self, "Create File Failed", f"Could not create file:\n{result}")
             else:
-                self.file_list.refresh()
-                self._update_snapshot()
+                self.refresh()
                 self.file_list.select_item_by_name(name)
 
 class MainWindow(QMainWindow):
@@ -1032,7 +994,13 @@ class MainWindow(QMainWindow):
         if self.tab_widget.count() > 1:
             # Update recent tab order before closing
             self.update_recent_tab_order_on_close(index)
+            widget = self.tab_widget.widget(index)
             self.tab_widget.removeTab(index)
+            if isinstance(widget, FileTab):
+                # removeTab() only hides the page; without this every closed
+                # tab kept its watcher and timers alive forever.
+                widget.shutdown()
+                widget.deleteLater()
             self.update_tab_visibility()
         # Don't close the last tab
 
@@ -1141,9 +1109,7 @@ class MainWindow(QMainWindow):
 
     def open_with_application(self, path, application):
         """Open file with the specified application"""
-        from core.application_manager import ApplicationManager
-        app_manager = ApplicationManager()
-        success, error = app_manager.open_with_application(path, application)
+        success, error = get_application_manager().open_with_application(path, application)
         if not success:
             QMessageBox.warning(self, "Open Failed", f"Could not open with {application.name}:\n{error}")
 
@@ -1392,8 +1358,8 @@ class MainWindow(QMainWindow):
 
     def _refresh_visible_tab(self):
         tab = self.get_current_tab()
-        if tab and hasattr(tab, 'file_list'):
-            tab.file_list.refresh()
+        if tab:
+            tab.refresh()
 
     def restore_settings(self):
         """Restore window settings"""

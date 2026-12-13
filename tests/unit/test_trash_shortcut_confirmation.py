@@ -22,18 +22,10 @@ def test_trash_shortcut_confirmation_accept(qapp, tmp_path, monkeypatch):
     fl = tab.file_list
     assert fl.select_item_by_name("alpha.txt")
     # Add beta.log to selection without clearing first selection
-    for row in range(fl.source_model.rowCount()):
-        item = fl.source_model.item(row, 0)
-        if not item:
-            continue
-        p = item.data(Qt.ItemDataRole.UserRole)
-        if os.path.basename(p) == "beta.log":
-            src_index = fl.source_model.index(row, 0)
-            proxy_index = fl.proxy_model.mapFromSource(src_index)
-            sel_model = fl.selectionModel()
-            if sel_model and proxy_index.isValid():
-                sel_model.select(proxy_index, sel_model.SelectionFlag.Select | sel_model.SelectionFlag.Rows)  # type: ignore[attr-defined]
-            break
+    proxy_index = fl.index_for_name("beta.log")
+    sel_model = fl.selectionModel()
+    assert sel_model is not None and proxy_index.isValid()
+    sel_model.select(proxy_index, sel_model.SelectionFlag.Select | sel_model.SelectionFlag.Rows)  # type: ignore[attr-defined]
 
     trashed = []
     def fake_move_to_trash(path):

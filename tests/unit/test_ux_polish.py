@@ -2,7 +2,7 @@
 right-aligned size column, FilterBar styling, and tab close-on-hover.
 """
 import os
-from PyQt6.QtCore import Qt, QRegularExpression
+from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QTabWidget, QMessageBox
 
 from core.file_operations import FileOperations
@@ -56,10 +56,8 @@ def _populate_list(view, tmp_path, names_with_sizes):
 
 def test_size_column_header_right_aligned(qapp):
     view = FileListView()
-    header_item = view.source_model.horizontalHeaderItem(1)
-    assert header_item is not None
-    align = header_item.textAlignment()
-    assert align & Qt.AlignmentFlag.AlignRight
+    align = view.source_model.headerData(1, Qt.Orientation.Horizontal, Qt.ItemDataRole.TextAlignmentRole)
+    assert align & Qt.AlignmentFlag.AlignRight.value
 
 
 def test_size_cells_right_aligned(qapp, tmp_path):
@@ -67,11 +65,11 @@ def test_size_cells_right_aligned(qapp, tmp_path):
     _populate_list(view, tmp_path, [("a.txt", 5), ("b.txt", 2048)])
     # find a non-directory row and check size item alignment
     found = False
-    for row in range(view.source_model.rowCount()):
-        name_item = view.source_model.item(row, 0)
-        size_item = view.source_model.item(row, 1)
-        if name_item and size_item and not bool(name_item.data(Qt.ItemDataRole.UserRole + 1)):
-            assert size_item.textAlignment() & Qt.AlignmentFlag.AlignRight
+    model = view.source_model
+    for row in range(model.rowCount()):
+        if not model.data(model.index(row, 0), Qt.ItemDataRole.UserRole + 1):
+            align = model.data(model.index(row, 1), Qt.ItemDataRole.TextAlignmentRole)
+            assert align & Qt.AlignmentFlag.AlignRight.value
             found = True
     assert found, "Expected at least one file row populated"
 
@@ -97,15 +95,10 @@ def test_empty_filter_overlay_shown_when_filter_hides_all(qapp, tmp_path):
     view = FileListView()
     view.show()  # needed for visibility checks
     _populate_list(view, tmp_path, [("alpha.txt", 1), ("beta.txt", 1)])
-    regex = QRegularExpression(
-        "zzzzzzzzz_no_match", QRegularExpression.PatternOption.CaseInsensitiveOption
-    )
-    view.proxy_model.setFilterRegularExpression(regex)
-    view._update_empty_filter_overlay()
+    view.set_filter_text("zzzzzzzzz_no_match")
     assert view._empty_filter_label.isVisible()
     # Removing the filter hides the overlay again
-    view.proxy_model.setFilterRegularExpression(QRegularExpression(""))
-    view._update_empty_filter_overlay()
+    view.set_filter_text("")
     assert not view._empty_filter_label.isVisible()
 
 

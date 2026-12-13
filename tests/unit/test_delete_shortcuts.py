@@ -19,20 +19,10 @@ def _select_two(tab: FileTab):
     fl = tab.file_list
     assert fl.select_item_by_name("file1.txt")
     # Select second while keeping first selected
-    # Find second item index in source model
-    for row in range(fl.source_model.rowCount()):
-        item = fl.source_model.item(row, 0)
-        if not item:
-            continue
-        p = item.data(Qt.ItemDataRole.UserRole)
-        if os.path.basename(p) == "file2.log":
-            src_index = fl.source_model.index(row, 0)
-            proxy_index = fl.proxy_model.mapFromSource(src_index)
-            sel_model = fl.selectionModel()
-            assert sel_model is not None
-            # Extend selection to include second item
-            sel_model.select(proxy_index, sel_model.SelectionFlag.Select | sel_model.SelectionFlag.Rows)  # type: ignore[attr-defined]
-            break
+    proxy_index = fl.index_for_name("file2.log")
+    sel_model = fl.selectionModel()
+    assert sel_model is not None and proxy_index.isValid()
+    sel_model.select(proxy_index, sel_model.SelectionFlag.Select | sel_model.SelectionFlag.Rows)  # type: ignore[attr-defined]
     selected = tab.file_list.get_selected_items()
     assert len(selected) == 2
     return selected

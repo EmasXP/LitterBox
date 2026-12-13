@@ -25,7 +25,7 @@ def test_open_shows_app_name_for_regular_file(qapp, monkeypatch, tmp_path):
     mock_app_manager.get_default_application.return_value = mock_app
 
     # Patch ApplicationManager
-    with patch('core.application_manager.ApplicationManager', return_value=mock_app_manager):
+    with patch('ui.main_window.get_application_manager', return_value=mock_app_manager):
         tab = FileTab(tmp_path)
 
         # Get default app name
@@ -78,7 +78,7 @@ def test_app_name_cache_works(qapp, monkeypatch, tmp_path):
     mock_app_manager = MagicMock()
     mock_app_manager.get_default_application.return_value = mock_app
 
-    with patch('core.application_manager.ApplicationManager', return_value=mock_app_manager):
+    with patch('ui.main_window.get_application_manager', return_value=mock_app_manager):
         tab = FileTab(tmp_path)
 
         # First call - should query ApplicationManager
@@ -113,7 +113,7 @@ def test_cache_cleared_on_navigation(qapp, monkeypatch, tmp_path):
     mock_app_manager = MagicMock()
     mock_app_manager.get_default_application.return_value = mock_app
 
-    with patch('core.application_manager.ApplicationManager', return_value=mock_app_manager):
+    with patch('ui.main_window.get_application_manager', return_value=mock_app_manager):
         tab = FileTab(dir1)
 
         # Get app name for file in dir1
@@ -152,7 +152,7 @@ def test_context_menu_shows_app_name(qapp, monkeypatch, tmp_path):
 
     monkeypatch.setattr(QMenu, 'exec', capture_exec)
 
-    with patch('core.application_manager.ApplicationManager', return_value=mock_app_manager):
+    with patch('ui.main_window.get_application_manager', return_value=mock_app_manager):
         tab = FileTab(tmp_path)
 
         # Trigger context menu
@@ -266,7 +266,7 @@ def test_no_app_name_when_no_default_found(qapp, monkeypatch, tmp_path):
 
     monkeypatch.setattr(QMenu, 'exec', capture_exec)
 
-    with patch('core.application_manager.ApplicationManager', return_value=mock_app_manager):
+    with patch('ui.main_window.get_application_manager', return_value=mock_app_manager):
         tab = FileTab(tmp_path)
 
         # Trigger context menu
@@ -298,7 +298,7 @@ def test_graceful_handling_of_app_manager_errors(qapp, monkeypatch, tmp_path):
     mock_app_manager = MagicMock()
     mock_app_manager.get_default_application.side_effect = Exception("Test error")
 
-    with patch('core.application_manager.ApplicationManager', return_value=mock_app_manager):
+    with patch('ui.main_window.get_application_manager', return_value=mock_app_manager):
         tab = FileTab(tmp_path)
 
         # Should not raise an exception

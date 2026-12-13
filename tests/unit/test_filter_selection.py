@@ -23,43 +23,40 @@ def test_filter_selection():
         tab = FileTab(tmp)
         tab.navigate_to(tmp)
 
-        # Ensure file list populated
-        model = tab.file_list.source_model
-        assert model.rowCount() == len(names)
+        fl = tab.file_list
+        assert fl.source_model.rowCount() == len(names)
 
-        # Select the second item after initial sort (FileListView sorts? assume name order)
-        # We'll locate item named 'alpine.txt'
+        def current_name():
+            path = fl.current_item_path()
+            assert path, "No current item"
+            return os.path.basename(path)
+
         target_name = 'alpine.txt'
-        target_index = None
-        for row in range(model.rowCount()):
-            item = model.item(row, 0)
-            if item and item.text() == target_name:
-                # Map to proxy (the proxy may re-order; use select_item_by_name for reliability)
-                tab.file_list.select_item_by_name(target_name)
-                target_index = tab.file_list.currentIndex()
-                break
-        assert target_index and target_index.isValid(), "Failed to select target item before filtering"
+        assert fl.select_item_by_name(target_name)
 
-        # Apply filter that should keep 'alpine.txt' visible (common prefix 'al')
+        # A filter that keeps the current item keeps it current.
         tab.apply_filter('al')
-        cur_idx = tab.file_list.currentIndex()
-        assert cur_idx.isValid(), "Selection lost after applying filter"
-        src_idx = tab.file_list.proxy_model.mapToSource(cur_idx)
-        sel_item = model.item(src_idx.row(), 0)
-        assert sel_item and sel_item.text() == target_name, "Wrong item selected after filter"
+        assert current_name() == target_name
+        assert fl.visible_names() == ['alpha.txt', 'alpine.txt']
 
-        # Clear filter and ensure selection still same
+        # Clearing the filter keeps it too.
         tab.clear_filter()
-        cur_idx2 = tab.file_list.currentIndex()
-        assert cur_idx2.isValid(), "Selection lost after clearing filter"
-        src_idx2 = tab.file_list.proxy_model.mapToSource(cur_idx2)
-        sel_item2 = model.item(src_idx2.row(), 0)
-        assert sel_item2 and sel_item2.text() == target_name, "Selection changed after clearing filter"
+        assert current_name() == target_name
 
-        # Apply a filter that excludes the selected item => selection should move (implementation chooses first row)
+        # A filter that hides it moves to the first match.
         tab.apply_filter('gamma')
-        cur_idx3 = tab.file_list.currentIndex()
-        assert cur_idx3.isValid(), "No selection after restrictive filter"
-        src_idx3 = tab.file_list.proxy_model.mapToSource(cur_idx3)
-        new_item = model.item(src_idx3.row(), 0)
-        assert new_item and new_item.text() == 'gamma.txt', "Did not select first remaining item after restrictive filter"
+        assert current_name() == 'gamma.txt'
+
+
+def test_filter_is_literal_text(qapp, tmp_path):
+    """Regex metacharacters are matched literally and never error out."""
+    for n in ["a.b.txt", "aXb.txt", "notes (1).txt", "c++.md"]:
+        (tmp_path / n).write_text("")
+    tab = FileTab(str(tmp_path))
+    fl = tab.file_list
+    tab.apply_filter('a.b')
+    assert fl.visible_names() == ['a.b.txt']
+    tab.apply_filter('(1')
+    assert fl.visible_names() == ['notes (1).txt']
+    tab.apply_filter('C++')
+    assert fl.visible_names() == ['c++.md']
