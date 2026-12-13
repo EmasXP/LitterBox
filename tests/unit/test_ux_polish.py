@@ -35,6 +35,37 @@ def test_filter_bar_has_no_hardcoded_colors(qapp):
     qss = bar.styleSheet()
     assert "#f0f0f0" not in qss
     assert "background-color" not in qss
+    assert "border-top" in qss
+    assert "palette(mid)" in qss
+
+
+def test_status_bar_padding_and_compact_height(qapp, qtbot, tmp_path):
+    """Status bar has balanced horizontal padding and does not inflate or
+    jump vertically because of the hidden Undo button."""
+    from ui.main_window import MainWindow
+    from ui.style import SPACING_MD
+
+    win = MainWindow([str(tmp_path)])
+    qtbot.addWidget(win)
+    win.resize(640, 400)
+    win.show()
+    qapp.processEvents()
+
+    sb = win.statusBar()
+    assert sb is not None
+    assert not sb.isSizeGripEnabled()
+    assert win._status_label.geometry().left() >= SPACING_MD
+    right_gap = sb.width() - (win._free_space_label.geometry().right() + 1)
+    assert right_gap >= SPACING_MD
+
+    normal_height = sb.height()
+    # Showing the Undo button should not make the status bar jump in height.
+    win.show_status_message("Moved item to the Trash.", undo=True)
+    qapp.processEvents()
+    assert sb.height() == normal_height
+    assert normal_height <= win._status_label.sizeHint().height() + 10
+    for tab in win.tabs():
+        tab.shutdown()
 
 
 def test_filter_bar_line_edit_has_accessibility(qapp):

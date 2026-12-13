@@ -17,8 +17,8 @@ from PyQt6.QtCore import (QEvent, QFileSystemWatcher, QObject, Qt, QTimer,
 from PyQt6.QtGui import QAction, QGuiApplication, QIcon, QKeyEvent, QKeySequence
 from PyQt6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel,
                              QLineEdit, QMainWindow, QMenu, QMessageBox,
-                             QTabBar, QTabWidget, QToolBar, QToolButton,
-                             QVBoxLayout, QWidget)
+                             QPushButton, QTabBar, QTabWidget, QToolBar,
+                             QToolButton, QVBoxLayout, QWidget)
 
 from core import terminal
 from core.application_manager import get_application_manager
@@ -53,6 +53,11 @@ def display_name(path: str) -> str:
     return os.path.basename(path) or path
 
 
+def _escape_mnemonic(text: str) -> str:
+    """Escape literal '&' so Qt does not treat it as an accelerator key."""
+    return text.replace("&", "&&")
+
+
 def _quoted_list(paths: List[str], limit: int = 5) -> str:
     lines = [f"• {os.path.basename(p)}" for p in paths[:limit]]
     if len(paths) > limit:
@@ -80,7 +85,7 @@ class FilterBar(QFrame):
 
     filter_changed = pyqtSignal(str)
     filter_cleared = pyqtSignal()
-    navigate_list = pyqtSignal(str)  # 'up', 'down'
+    navigate_list = pyqtSignal(str)  # 'up', 'down', 'page_up', 'page_down'
     item_activated = pyqtSignal()
 
     def __init__(self, parent=None):
@@ -89,8 +94,11 @@ class FilterBar(QFrame):
         self.setVisible(False)
 
     def setup_ui(self):
-        # Platform-styled frame, no hard-coded colours (works in dark themes).
-        self.setFrameStyle(QFrame.Shape.StyledPanel)
+        # Top divider using the theme palette (no hard-coded colours so dark
+        # themes work cleanly).
+        self.setObjectName("filterBar")
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setStyleSheet("#filterBar { border-top: 1px solid palette(mid); }")
         self.setAutoFillBackground(True)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(SPACING_MD, SPACING_SM, SPACING_MD, SPACING_SM)
@@ -100,8 +108,37 @@ class FilterBar(QFrame):
         self.filter_edit.setClearButtonEnabled(True)
         self.filter_edit.setAccessibleName("Filter files")
         self.filter_edit.setToolTip("Type to filter the file list. Press Esc to clear.")
+        filter_icon = themed_icon("view-filter", "edit-find")
+        if not filter_icon.isNull():
+            self.filter_edit.addAction(filter_icon, QLineEdit.ActionPosition.LeadingPosition)
         self.filter_edit.textChanged.connect(self.filter_changed)
-        layout.addWidget(self.filter_edit)
+        layout.addWidget(self.filter_edit, 1)
+
+        self.match_label = QLabel()
+        self.match_label.setStyleSheet("color: palette(placeholder-text);")
+        self.match_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.match_label.hide()
+        layout.addWidget(self.match_label)
+
+        self.close_button = QToolButton()
+        self.close_button.setIcon(themed_icon("window-close", "dialog-close"))
+        self.close_button.setText("×")
+        self.close_button.setAutoRaise(True)
+        self.close_button.setToolTip("Close filter bar (Esc)")
+        self.close_button.setAccessibleName("Close filter bar")
+        self.close_button.clicked.connect(self.hide_filter)
+        layout.addWidget(self.close_button)
+
+    def set_match_count(self, shown: int, total: int, active: bool):
+        """Show how many items match the active filter."""
+        if not active:
+            self.match_label.hide()
+            return
+        if shown == 0:
+            self.match_label.setText("No matches")
+        else:
+            self.match_label.setText(f"{shown} of {total}")
+        self.match_label.show()
 
     def show_filter(self, initial_text=""):
         self.filter_edit.setText(initial_text)
@@ -110,6 +147,7 @@ class FilterBar(QFrame):
 
     def hide_filter(self):
         self.filter_edit.clear()
+        self.match_label.hide()
         self.setVisible(False)
         self.filter_cleared.emit()
 
@@ -123,6 +161,10 @@ class FilterBar(QFrame):
             self.navigate_list.emit('up')
         elif key == Qt.Key.Key_Down:
             self.navigate_list.emit('down')
+        elif key == Qt.Key.Key_PageUp:
+            self.navigate_list.emit('page_up')
+        elif key == Qt.Key.Key_PageDown:
+            self.navigate_list.emit('page_down')
         elif key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             self.item_activated.emit()
         else:
@@ -275,6 +317,43 @@ class FileTab(QWidget):
     def go_forward(self) -> bool:
         return self._go_history(self._forward, self._back)
 
+    def back_history(self) -> List[str]:
+        """Visited paths behind the current folder, most recent first."""
+        return [path for path, _name in reversed(self._back)]
+
+    def forward_history(self) -> List[str]:
+        """Visited paths ahead of the current folder, nearest first."""
+        return [path for path, _name in reversed(self._forward)]
+
+    def go_back_steps(self, steps: int) -> bool:
+        """Jump ``steps`` entries back in history (1 == go_back)."""
+        return self._go_history_steps(self._back, self._forward, steps)
+
+    def go_forward_steps(self, steps: int) -> bool:
+        """Jump ``steps`` entries forward in history (1 == go_forward)."""
+        return self._go_history_steps(self._forward, self._back, steps)
+
+    def _go_history_steps(self, source, other, steps: int) -> bool:
+        if steps <= 0 or not source:
+            return False
+        count = min(steps, len(source))
+        self._push_history(other)
+        target_entry = None
+        for i in range(count):
+            entry = source.pop()
+            if i < count - 1:
+                other.append(entry)
+                del other[:-self.MAX_HISTORY]
+            else:
+                target_entry = entry
+        if target_entry is None:
+            return False
+        path, name = target_entry
+        if os.path.isdir(path):
+            self._enter(path, [name] if name else None)
+            return True
+        return self._go_history(source, other)
+
     def go_up(self) -> bool:
         if not self.can_go_up():
             return False
@@ -310,6 +389,12 @@ class FileTab(QWidget):
             return
         self.file_list.refresh()
         self._dir_signature = self._read_dir_signature()
+        if self.filter_bar.isVisible() and self.file_list.filter_text():
+            self.filter_bar.set_match_count(
+                self.file_list.proxy_model.rowCount(),
+                self.file_list.source_model.rowCount(),
+                active=True,
+            )
 
     def _recover_from_missing_folder(self):
         """The shown folder was deleted or unmounted: go to the nearest parent."""
@@ -482,7 +567,7 @@ class FileTab(QWidget):
         if not multiple:
             app_name = self.get_default_app_name(path)
             if app_name:
-                open_text = f"Open ({app_name})"
+                open_text = f"Open ({_escape_mnemonic(app_name)})"
         if is_executable:
             open_slot = lambda: self.handle_executable_activation(path)
         elif is_dir:
@@ -496,8 +581,7 @@ class FileTab(QWidget):
                              icon=themed_icon("tab-new"))
             _add_menu_action(menu, "Open Terminal &Here", lambda: self.open_terminal_here(path),
                              icon=themed_icon("utilities-terminal"))
-        _add_menu_action(menu, "Open &With…", lambda: self._open_with(path), "Ctrl+Return",
-                         themed_icon("document-open"), enabled=not multiple and os.path.isfile(path))
+        self._add_open_with_menu(menu, path, enabled=not multiple and os.path.isfile(path))
 
         menu.addSeparator()
         _add_menu_action(menu, "Cu&t", lambda: main_window and main_window.copy_selection(True, selected_items),
@@ -506,9 +590,15 @@ class FileTab(QWidget):
                          QKeySequence.StandardKey.Copy, themed_icon("edit-copy"))
         _add_menu_action(menu, "Copy &Location", lambda: self._copy_location(selected_items),
                          "Ctrl+Alt+C", themed_icon("edit-copy-path", "edit-copy"))
-        _add_menu_action(menu, "&Paste", lambda: main_window and main_window.paste_into_current(),
-                         QKeySequence.StandardKey.Paste, themed_icon("edit-paste"),
-                         enabled=ClipboardManager.get_files() is not None)
+        if is_dir and not multiple:
+            _add_menu_action(menu, "&Paste Into Folder",
+                             lambda: main_window and main_window.paste_into_current(destination=path),
+                             QKeySequence.StandardKey.Paste, themed_icon("edit-paste"),
+                             enabled=ClipboardManager.get_files() is not None)
+        else:
+            _add_menu_action(menu, "&Paste", lambda: main_window and main_window.paste_into_current(),
+                             QKeySequence.StandardKey.Paste, themed_icon("edit-paste"),
+                             enabled=ClipboardManager.get_files() is not None)
 
         menu.addSeparator()
         _add_menu_action(menu, "Rena&me…", lambda: self.rename_item(path), Qt.Key.Key_F2,
@@ -524,18 +614,52 @@ class FileTab(QWidget):
             menu.addSeparator()
             places = PlacesManager()
             if places.is_bookmarked(path):
-                _add_menu_action(menu, "Remove from Places", lambda: self._set_bookmarked(path, False),
+                _add_menu_action(menu, "Remove from &Places", lambda: self._set_bookmarked(path, False),
                                  icon=themed_icon("bookmark-remove", "bookmarks"))
             else:
-                _add_menu_action(menu, "Add to Places", lambda: self._set_bookmarked(path, True),
+                _add_menu_action(menu, "Add to &Places", lambda: self._set_bookmarked(path, True),
                                  icon=themed_icon("bookmark-new", "bookmarks"))
 
         menu.addSeparator()
-        _add_menu_action(menu, "Properties",
+        _add_menu_action(menu, "P&roperties",
                          lambda: main_window and main_window.show_properties(path),
                          "Alt+Return", themed_icon("document-properties"))
         menu.exec(position)
         menu.deleteLater()
+
+    def _add_open_with_menu(self, menu: QMenu, path: str, enabled: bool):
+        """Dolphin-style 'Open With' submenu listing recommended apps."""
+        if not enabled:
+            _add_menu_action(menu, "Open &With…", lambda: self._open_with(path), "Ctrl+Return",
+                             themed_icon("document-open"), enabled=False)
+            return
+        ranked = []
+        try:
+            ranked = list(get_application_manager().get_ranked_applications_for_file(path))[:6]
+        except Exception:
+            ranked = []
+        if not ranked:
+            _add_menu_action(menu, "Open &With…", lambda: self._open_with(path), "Ctrl+Return",
+                             themed_icon("document-open"), enabled=True)
+            return
+        submenu = menu.addMenu(themed_icon("document-open"), "Open &With")
+        if submenu is None:
+            return
+        main_window = self._main_window()
+        for app in ranked:
+            icon_name = getattr(app, 'icon', '') or ''
+            icon = (QIcon(icon_name) if os.path.isabs(icon_name) and os.path.exists(icon_name)
+                    else themed_icon(icon_name, "application-x-executable") if icon_name
+                    else themed_icon("application-x-executable"))
+            label = _escape_mnemonic(getattr(app, 'name', '') or str(app))
+            _add_menu_action(
+                submenu, label,
+                lambda a=app: main_window.open_with_application(path, a) if main_window else None,
+                icon=icon,
+            )
+        submenu.addSeparator()
+        _add_menu_action(submenu, "&Other Application…", lambda: self._open_with(path),
+                         "Ctrl+Return", themed_icon("system-run", "document-open"))
 
     def show_background_menu(self, position):
         """Context menu for the empty area of the list (the folder itself)."""
@@ -551,6 +675,8 @@ class FileTab(QWidget):
                          enabled=ClipboardManager.get_files() is not None)
         _add_menu_action(menu, "Select &All", self.file_list.selectAll,
                          QKeySequence.StandardKey.SelectAll, themed_icon("edit-select-all"))
+        _add_menu_action(menu, "&Invert Selection", self.file_list.invert_selection,
+                         "Ctrl+Shift+A", themed_icon("edit-select-invert"))
         menu.addSeparator()
         hidden = _add_menu_action(menu, "Show &Hidden Files",
                                   lambda: main_window and main_window.set_show_hidden(not self.file_list.show_hidden),
@@ -560,7 +686,7 @@ class FileTab(QWidget):
         _add_menu_action(menu, "Open Terminal &Here", self.open_terminal_here, "Shift+F4",
                          themed_icon("utilities-terminal"))
         menu.addSeparator()
-        _add_menu_action(menu, "Properties",
+        _add_menu_action(menu, "P&roperties",
                          lambda: main_window and main_window.show_properties(self.current_path),
                          icon=themed_icon("document-properties"))
         menu.exec(position)
@@ -570,6 +696,10 @@ class FileTab(QWidget):
         clipboard = QGuiApplication.clipboard()
         if clipboard is not None and paths:
             clipboard.setText("\n".join(paths))
+            if len(paths) == 1:
+                self.message.emit("Copied location to clipboard.")
+            else:
+                self.message.emit(f"Copied {len(paths)} locations to clipboard.")
 
     def _set_bookmarked(self, path: str, bookmarked: bool):
         places = PlacesManager()
@@ -737,10 +867,13 @@ class FileTab(QWidget):
                 first = fl.proxy_model.index(0, 0)
                 if first.isValid():
                     fl.setCurrentIndex(first)
+        self.filter_bar.set_match_count(
+            fl.proxy_model.rowCount(), fl.source_model.rowCount(), active=True)
         self.status_changed.emit()
 
     def clear_filter(self):
         self.file_list.set_filter_text("")
+        self.filter_bar.set_match_count(0, 0, active=False)
         if self.file_list.currentIndex().isValid():
             self.file_list.ensure_current_selection_visible()
         else:
@@ -749,18 +882,21 @@ class FileTab(QWidget):
         self.status_changed.emit()
 
     def handle_filter_navigation(self, direction):
+        count = self.file_list.proxy_model.rowCount()
+        if count <= 0:
+            return
         current = self.file_list.currentIndex()
         if not current.isValid():
             self.file_list.select_first_item_if_none_selected()
             return
-        step = {'up': -1, 'down': 1}.get(direction)
+        page = max(1, self.file_list.viewport().height() // max(1, self.file_list.sizeHintForRow(0)) - 1) if self.file_list.viewport() else 10
+        step = {'up': -1, 'down': 1, 'page_up': -page, 'page_down': page}.get(direction)
         if step is None:
             return
-        row = current.row() + step
-        if 0 <= row < self.file_list.proxy_model.rowCount():
-            index = self.file_list.proxy_model.index(row, 0)
-            self.file_list.setCurrentIndex(index)
-            self.file_list.scrollTo(index)
+        row = max(0, min(count - 1, current.row() + step))
+        index = self.file_list.proxy_model.index(row, 0)
+        self.file_list.setCurrentIndex(index)
+        self.file_list.scrollTo(index)
 
     def activate_current_item(self):
         entry = self.file_list.entry_for_index(self.file_list.currentIndex())
@@ -840,45 +976,59 @@ class MainWindow(QMainWindow):
         A = self._action
         A("back", "&Back", self.go_back, ["Alt+Left", QKeySequence(QKeySequence.StandardKey.Back)],
           themed_icon("go-previous"), "Go back (Alt+Left)")
-        A("forward", "&Forward", self.go_forward, ["Alt+Right"],
+        A("forward", "&Forward", self.go_forward,
+          ["Alt+Right", QKeySequence(QKeySequence.StandardKey.Forward)],
           themed_icon("go-next"), "Go forward (Alt+Right)")
         A("up", "&Up", self.go_up, ["Alt+Up"], themed_icon("go-up"), "Go to the parent folder (Alt+Up)")
         A("home", "&Home", self.go_home, ["Alt+Home"], themed_icon("go-home", "user-home"),
           "Go to your home folder (Alt+Home)")
-        A("reload", "&Reload", self._reload, ["F5", "Ctrl+R"], themed_icon("view-refresh"))
-        A("new_tab", "New &Tab", lambda: self.add_new_tab(), ["Ctrl+T"], themed_icon("tab-new"))
+        A("reload", "&Reload", self._reload, ["F5", "Ctrl+R"], themed_icon("view-refresh"),
+          "Reload the current folder (F5)")
+        A("new_tab", "New &Tab", lambda: self.add_new_tab(), ["Ctrl+T"], themed_icon("tab-new"),
+          "Open a new tab (Ctrl+T)")
         A("close_tab", "&Close Tab", lambda: self.close_tab(self.tab_widget.currentIndex()),
-          ["Ctrl+W"], themed_icon("tab-close"))
+          ["Ctrl+W"], themed_icon("tab-close"), "Close the current tab (Ctrl+W)")
         A("new_folder", "New &Folder…", self.create_new_folder, ["Alt+Shift+N"],
           themed_icon("folder-new", "folder-create"), "New Folder (Alt+Shift+N)")
         A("new_file", "New F&ile…", self.create_new_file, ["Ctrl+Shift+N"],
           themed_icon("document-new", "text-x-generic"), "New File (Ctrl+Shift+N)")
         A("show_hidden", "Show &Hidden Files", self.set_show_hidden, ["Ctrl+H", "Alt+."],
-          checkable=True)
+          tip="Show or hide hidden files (Ctrl+H)", checkable=True)
         A("undo", "&Undo", self.undo, [QKeySequence(QKeySequence.StandardKey.Undo)],
-          themed_icon("edit-undo"))
+          themed_icon("edit-undo"), "Undo the last action (Ctrl+Z)")
         A("copy", "&Copy", lambda: self.copy_selection(False), [QKeySequence(QKeySequence.StandardKey.Copy)],
-          themed_icon("edit-copy"))
+          themed_icon("edit-copy"), "Copy selected items (Ctrl+C)")
         A("cut", "Cu&t", lambda: self.copy_selection(True), [QKeySequence(QKeySequence.StandardKey.Cut)],
-          themed_icon("edit-cut"))
+          themed_icon("edit-cut"), "Cut selected items (Ctrl+X)")
         A("paste", "&Paste", self.paste_into_current, [QKeySequence(QKeySequence.StandardKey.Paste)],
-          themed_icon("edit-paste"))
-        A("copy_location", "Copy &Location", self.copy_location, ["Ctrl+Alt+C"])
+          themed_icon("edit-paste"), "Paste items into this folder (Ctrl+V)")
+        A("copy_location", "Copy &Location", self.copy_location, ["Ctrl+Alt+C"],
+          themed_icon("edit-copy-path", "edit-copy"), "Copy the full path of selected items (Ctrl+Alt+C)")
         A("select_all", "Select &All", self._select_all, [QKeySequence(QKeySequence.StandardKey.SelectAll)],
-          themed_icon("edit-select-all"))
+          themed_icon("edit-select-all"), "Select all items (Ctrl+A)")
+        A("invert_selection", "&Invert Selection", self._invert_selection, ["Ctrl+Shift+A"],
+          themed_icon("edit-select-invert"), "Invert the current selection (Ctrl+Shift+A)")
         A("filter", "&Filter…", self._show_filter, ["Ctrl+I", "Ctrl+F"],
-          themed_icon("view-filter", "edit-find"))
-        A("edit_location", "Edit &Location", self.toggle_path_edit, ["Ctrl+L", "F6"])
+          themed_icon("view-filter", "edit-find"), "Filter items in this folder (Ctrl+I)")
+        A("edit_location", "Edit &Location", self.toggle_path_edit, ["Ctrl+L", "F6"],
+          tip="Type or paste a folder path (Ctrl+L)")
         A("properties", "&Properties", self.show_current_properties, ["Alt+Return"],
-          themed_icon("document-properties"))
-        A("open_with", "Open &With…", self.show_current_open_with, ["Ctrl+Return"])
+          themed_icon("document-properties"), "Show properties of the selected item (Alt+Enter)")
+        A("open_with", "Open &With…", self.show_current_open_with, ["Ctrl+Return"],
+          tip="Choose an application to open the selected file (Ctrl+Enter)")
         A("terminal", "Open &Terminal Here", self.open_terminal_here, ["Shift+F4"],
-          themed_icon("utilities-terminal"))
+          themed_icon("utilities-terminal"), "Open a terminal in this folder (Shift+F4)")
         A("prev_tab", "Previous Tab", self.switch_to_left_tab, ["Ctrl+PgUp"])
         A("next_tab", "Next Tab", self.switch_to_right_tab, ["Ctrl+PgDown"])
+        A("move_tab_left", "Move Tab Left", self.move_tab_left, ["Ctrl+Shift+PgUp"])
+        A("move_tab_right", "Move Tab Right", self.move_tab_right, ["Ctrl+Shift+PgDown"])
         A("recent_tab", "Recent Tab", self.switch_to_recent_tab, ["Ctrl+Tab"])
+        for num in range(1, 10):
+            A(f"tab_{num}", f"Switch to Tab {num}",
+              lambda n=num: self.switch_to_tab_number(n), [f"Alt+{num}"])
         A("about", f"&About {APP_NAME}", self.show_about, icon=themed_icon("help-about"))
-        A("quit", "&Quit", self.close, ["Ctrl+Q"], themed_icon("application-exit"))
+        A("quit", "&Quit", self.close, ["Ctrl+Q"], themed_icon("application-exit"),
+          f"Quit {APP_NAME} (Ctrl+Q)")
         hidden = self.actions_by_name["show_hidden"]
         hidden.blockSignals(True)  # the tabs don't exist yet
         hidden.setChecked(bool(self.settings.get("show_hidden", True)))
@@ -921,13 +1071,28 @@ class MainWindow(QMainWindow):
 
         status = self.statusBar()
         assert status is not None
+        status.setSizeGripEnabled(False)
+        # QStatusBar's internal layout adds 2px on the left; align both sides
+        # to SPACING_MD so the text lines up with the filter bar above it.
+        status.setContentsMargins(SPACING_MD - 2, 0, SPACING_MD, 0)
+        status.setStyleSheet(
+            "QStatusBar { border-top: 1px solid palette(mid); }"
+            "QStatusBar::item { border: none; }"
+        )
         self._status_label = QLabel()
         self._status_label.setTextFormat(Qt.TextFormat.PlainText)
         status.addWidget(self._status_label, 1)
-        self._undo_button = QToolButton()
-        self._undo_button.setText("Undo")
+        # Compact flat button so QStatusBar doesn't inflate its height to fit a
+        # tall default QToolButton (even while hidden) or jump when Undo shows.
+        self._undo_button = QPushButton("Undo")
+        self._undo_button.setFlat(True)
         self._undo_button.setToolTip("Undo (Ctrl+Z)")
-        self._undo_button.setAutoRaise(True)
+        self._undo_button.setStyleSheet(
+            "QPushButton { border: 1px solid transparent; border-radius: 3px;"
+            " padding: 0px 6px; margin: 0px; }"
+            "QPushButton:hover { border: 1px solid palette(mid);"
+            " background-color: palette(button); }"
+        )
         self._undo_button.clicked.connect(self.undo)
         self._undo_button.hide()
         status.addPermanentWidget(self._undo_button)
@@ -949,11 +1114,20 @@ class MainWindow(QMainWindow):
         toolbar.addAction(acts["back"])
         toolbar.addAction(acts["forward"])
         toolbar.addAction(acts["up"])
+        # Right-click Back/Forward buttons for a history menu (like Dolphin).
+        for action_name, is_back in (("back", True), ("forward", False)):
+            btn = toolbar.widgetForAction(acts[action_name])
+            if btn is not None:
+                btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+                btn.customContextMenuRequested.connect(
+                    lambda pos, b=btn, back=is_back: self._show_history_menu(b, pos, back))
         toolbar.addSeparator()
 
         self.places_button = PlacesButton()
         self.places_button.setAccessibleName("Places")
         self.places_button.place_selected.connect(self.navigate_to_place)
+        self.places_button.place_open_in_new_tab.connect(
+            lambda p: self.add_new_tab(p, activate=False))
         toolbar.addWidget(self.places_button)
 
         nav_container = QWidget()
@@ -978,6 +1152,7 @@ class MainWindow(QMainWindow):
         menu.addAction(acts["undo"])
         menu.addAction(acts["paste"])
         menu.addAction(acts["select_all"])
+        menu.addAction(acts["invert_selection"])
         menu.addSeparator()
         menu.addAction(acts["show_hidden"])
         menu.addAction(acts["filter"])
@@ -1014,22 +1189,49 @@ class MainWindow(QMainWindow):
         if index < 0:
             self.add_new_tab()
 
+    def _show_history_menu(self, button: QWidget, pos, back: bool):
+        """Show a dropdown of back/forward history entries on right-click."""
+        tab = self.get_current_tab()
+        if tab is None:
+            return
+        entries = tab.back_history() if back else tab.forward_history()
+        if not entries:
+            return
+        menu = QMenu(self)
+        folder_icon = themed_icon("folder")
+        for steps, path in enumerate(entries[:15], 1):
+            label = _escape_mnemonic(display_name(path))
+            action = _add_menu_action(
+                menu, label,
+                lambda s=steps, b=back: tab.go_back_steps(s) if b else tab.go_forward_steps(s),
+                icon=folder_icon,
+            )
+            action.setToolTip(path)
+        menu.exec(button.mapToGlobal(pos))
+        menu.deleteLater()
+
     def _show_tab_menu(self, pos):
         bar = self.tab_widget.tabBar()
         if bar is None:
             return
         index = bar.tabAt(pos)
+        count = self.tab_widget.count()
         menu = QMenu(self)
         menu.addAction(self.actions_by_name["new_tab"])
         if index >= 0:
             tab = self.tab_widget.widget(index)
             if isinstance(tab, FileTab):
-                _add_menu_action(menu, "&Duplicate Tab", lambda: self.add_new_tab(tab.current_path))
+                _add_menu_action(menu, "&Duplicate Tab", lambda: self.add_new_tab(tab.current_path),
+                                 icon=themed_icon("tab-duplicate", "tab-new"))
             menu.addSeparator()
             _add_menu_action(menu, "&Close Tab", lambda: self.close_tab(index),
-                             icon=themed_icon("tab-close"), enabled=self.tab_widget.count() > 1)
+                             icon=themed_icon("tab-close"), enabled=count > 1)
             _add_menu_action(menu, "Close &Other Tabs", lambda: self.close_other_tabs(index),
-                             enabled=self.tab_widget.count() > 1)
+                             enabled=count > 1)
+            _add_menu_action(menu, "Close Tabs to the &Left", lambda: self.close_tabs_to_left(index),
+                             enabled=index > 0)
+            _add_menu_action(menu, "Close Tabs to the &Right", lambda: self.close_tabs_to_right(index),
+                             enabled=index < count - 1)
         menu.exec(bar.mapToGlobal(pos))
         menu.deleteLater()
 
@@ -1069,7 +1271,7 @@ class MainWindow(QMainWindow):
         tab.trashed.connect(self._record_trash)
         tab.renamed.connect(self._record_rename)
 
-        index = self.tab_widget.addTab(tab, display_name(tab.current_path))
+        index = self.tab_widget.addTab(tab, _escape_mnemonic(display_name(tab.current_path)))
         self.tab_widget.setTabToolTip(index, tab.current_path)
         if activate:
             self.tab_widget.setCurrentIndex(index)
@@ -1098,6 +1300,16 @@ class MainWindow(QMainWindow):
             if self.tab_widget.widget(i) is not keep:
                 self.close_tab(i)
 
+    def close_tabs_to_left(self, index: int):
+        """Close every tab to the left of ``index``."""
+        for i in reversed(range(min(index, self.tab_widget.count()))):
+            self.close_tab(i)
+
+    def close_tabs_to_right(self, index: int):
+        """Close every tab to the right of ``index``."""
+        for i in reversed(range(max(0, index + 1), self.tab_widget.count())):
+            self.close_tab(i)
+
     def update_tab_visibility(self):
         bar = self.tab_widget.tabBar()
         if isinstance(bar, QTabBar):
@@ -1114,7 +1326,7 @@ class MainWindow(QMainWindow):
     def update_tab_title_for_tab(self, tab, path):
         tab_index = self.tab_widget.indexOf(tab)
         if tab_index >= 0:
-            self.tab_widget.setTabText(tab_index, display_name(path))
+            self.tab_widget.setTabText(tab_index, _escape_mnemonic(display_name(path)))
             self.tab_widget.setTabToolTip(tab_index, path)
 
     def update_toolbar_path_if_current(self, tab, path):
@@ -1221,6 +1433,12 @@ class MainWindow(QMainWindow):
             tab.file_list.selectAll()
             tab.file_list.setFocus()
 
+    def _invert_selection(self):
+        tab = self.get_current_tab()
+        if tab:
+            tab.file_list.invert_selection()
+            tab.file_list.setFocus()
+
     def _show_filter(self):
         self._with_tab("show_filter_bar")
 
@@ -1304,6 +1522,30 @@ class MainWindow(QMainWindow):
         if count > 1:
             self.tab_widget.setCurrentIndex((self.tab_widget.currentIndex() + 1) % count)
 
+    def switch_to_tab_number(self, number: int):
+        """Switch to 1-based tab ``number`` (Alt+9 jumps to the last tab)."""
+        count = self.tab_widget.count()
+        if count <= 1 or number < 1:
+            return
+        if number == 9:
+            self.tab_widget.setCurrentIndex(count - 1)
+        elif number <= count:
+            self.tab_widget.setCurrentIndex(number - 1)
+
+    def move_tab_left(self):
+        """Move the current tab one position to the left (Ctrl+Shift+PageUp)."""
+        bar = self.tab_widget.tabBar()
+        idx = self.tab_widget.currentIndex()
+        if isinstance(bar, QTabBar) and idx > 0:
+            bar.moveTab(idx, idx - 1)
+
+    def move_tab_right(self):
+        """Move the current tab one position to the right (Ctrl+Shift+PageDown)."""
+        bar = self.tab_widget.tabBar()
+        idx = self.tab_widget.currentIndex()
+        if isinstance(bar, QTabBar) and 0 <= idx < self.tab_widget.count() - 1:
+            bar.moveTab(idx, idx + 1)
+
     def switch_to_recent_tab(self):
         if len(self.recent_tab_order) < 2:
             return
@@ -1360,6 +1602,10 @@ class MainWindow(QMainWindow):
 
     def _record_rename(self, old_path: str, new_path: str):
         self._push_undo("rename", (old_path, new_path), "Rename")
+        self.show_status_message(
+            f"Renamed “{os.path.basename(old_path)}” to “{os.path.basename(new_path)}”.",
+            undo=True,
+        )
 
     def undo(self):
         """Undo the last move to trash or rename."""
@@ -1408,6 +1654,11 @@ class MainWindow(QMainWindow):
         selected = paths or (tab.file_list.get_selected_items() if tab else [])
         if selected:
             ClipboardManager.set_files(selected, operation='cut' if cut else 'copy')
+            verb = "Cut" if cut else "Copied"
+            if len(selected) == 1:
+                self.show_status_message(f"{verb} “{os.path.basename(selected[0])}”.")
+            else:
+                self.show_status_message(f"{verb} {len(selected)} items.")
 
     def paste_into_current(self, destination: Optional[str] = None):
         tab = self.get_current_tab()
@@ -1495,7 +1746,7 @@ class MainWindow(QMainWindow):
                 decision = ConflictDecision('overwrite', apply_all=dlg.apply_all)
             elif dlg.decision == 'rename':
                 new_path = existing.parent / dlg.new_name if dlg.new_name else suggest_rename(existing)
-                decision = ConflictDecision('rename', new_path=new_path)
+                decision = ConflictDecision('rename', apply_all=dlg.apply_all, new_path=new_path)
             elif dlg.decision == 'skip':
                 decision = ConflictDecision('skip', apply_all=dlg.apply_all)
             elif dlg.decision != 'cancel':

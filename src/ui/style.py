@@ -13,6 +13,7 @@ SPACING_MD = 8   # default container padding / row breathing room
 SPACING_LG = 12  # generous separation between dialog sections
 
 # Standard icon sizes (px)
+ICON_SIZE_CHEVRON = 12  # breadcrumb separator chevrons
 ICON_SIZE_LIST = 16     # row icons in detailed list view
 ICON_SIZE_TOOLBAR = 20  # toolbar action icons
 

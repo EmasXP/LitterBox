@@ -11,22 +11,24 @@ I have an ambivalent relationship with vibe coding, but I realize I can’t stay
 ## Key features
 
 * Follows the freedesktop standards your desktop already uses: XDG user folders, GTK and KDE bookmarks, the Trash spec (with undo), `mimeapps.list` default applications, `.desktop` files and the system clipboard (cut/copy/paste works with Dolphin and GNOME Files)
-* "Places" drop down menu for quick access, including your bookmarks
+* "Places" drop down menu for quick access, including your bookmarks (synced with GTK and KDE places; middle-click to open in a new tab; "Manage Places…" to rename, reorder or remove)
 * Path bar with buttons
   * `Ctrl+L` (or `F6`, or clicking the empty part of the bar) switches to text input with folder completion; `Esc` returns to buttons
   * Accepts `~`, relative paths and `file://` URIs; typing a file path opens its folder with the file selected
   * Going up keeps the deeper folders as buttons, so you can go back down
+  * Clickable `›` separators between crumbs jump straight to sibling subfolders
   * Long paths collapse into a "…" menu instead of widening the window
-  * Middle-click a button to open that folder in a new tab
-* Back/forward history per tab, also with the mouse's back/forward buttons
+  * Middle-click a button to open that folder in a new tab; right-click for tab/copy/edit actions
+* Back/forward history per tab, also with the mouse's back/forward buttons (right-click Back/Forward for a history menu)
 * Detailed list view
   * Natural sorting ("file2" before "file10"), folders first, case-insensitive
   * Persistent column sort: The sort stays the same when navigating between folders, and between application sessions.
   * Hidden files are shown by default; `Ctrl+H` toggles them
-  * Type-to-filter files and folders with automatic filter bar appearance
+  * Cut items are visually dimmed until pasted or replaced on the clipboard
+  * Type-to-filter files and folders with automatic filter bar appearance (with match count and close button)
     * `Esc` to clear and hide the filter
-    * Arrow up/down navigation to focus entries in the filtered list
-  * Right-click context menu with the usual file operations, each showing its keyboard shortcut
+    * Arrow up/down and Page Up/Down navigation to focus entries in the filtered list
+  * Right-click (or `Menu` / `Shift+F10`) context menu with the usual file operations, each showing its keyboard shortcut, an "Open With" submenu for files, and "Paste Into Folder" for folders
   * `Enter` to open a file or a folder
     * Executable files will ask for permission to run before being run
     * Asks if to run in a terminal window if the executable might be a non-GUI application
@@ -35,17 +37,18 @@ I have an ambivalent relationship with vibe coding, but I realize I can’t stay
 * Multiple tabs
   * `Ctrl+T` to open a new tab, or double-click the empty part of the tab bar
   * `Ctrl+W`, the close button or a middle-click closes a tab
-  * Tabs can be reordered by dragging; right-click for Duplicate / Close Other Tabs
+  * Tabs can be reordered by dragging or with `Ctrl+Shift+PageUp` / `Ctrl+Shift+PageDown`; right-click for Duplicate / Close Other / Close to Left / Close to Right
+  * `Alt+1`–`Alt+9` jump directly to a tab (`Alt+9` jumps to the last tab)
   * Tab row is hidden when only one tab is open
 * Status bar with item count, selection size and free space
 * Undo (`Ctrl+Z`) for Move to Trash and Rename
-* Copy / Cut / Paste with a progress panel (speed, time left, cancel) and conflict handling: rename, overwrite, merge folders or skip, optionally for all remaining conflicts
+* Copy / Cut / Paste with a progress panel (speed, time left, cancel) and conflict handling: rename (with "Suggest New Name"), overwrite, merge folders or skip, optionally for all remaining conflicts, with newer/larger comparison
 * Rename and New Folder/File dialogs check the name while you type
 * Properties dialog
-  * File information, folder size and file count (calculated in the background)
-  * Permissions editing (keeps setuid/setgid/sticky bits)
-  * Default application selection
-* "Open With" dialog with search and an option to show all applications
+  * File icon header, file information, folder size and file count (calculated in the background)
+  * Permissions editing with octal display (keeps setuid/setgid/sticky bits; read-only guard when not owner)
+  * Default application selection (plus "Other…" to pick from all applications)
+* "Open With" dialog with search, category-grouped "Show all applications", and "Browse…" to choose a custom executable
 * Window and column sizes are saved between sessions
 * Live auto-refresh: Open tabs refresh when files are created, removed, renamed or modified by another application, keeping the selection and scroll position
 
@@ -64,10 +67,14 @@ I have an ambivalent relationship with vibe coding, but I realize I can’t stay
 | `Ctrl+F`, `Ctrl+I` | Filter |
 | `Ctrl+H`, `Alt+.` | Show/hide hidden files |
 | `Ctrl+A` | Select all |
+| `Ctrl+Shift+A` | Invert selection |
+| `Menu`, `Shift+F10` | Open context menu for focused item |
 | `Alt+<` / `Alt+>` | Jump to first / last item (Emacs-style) |
 | `Esc` | Clear filter (when active) and exit path edit mode (if active) |
 | `Ctrl+T` / `Ctrl+W` | New tab / close tab |
 | `Ctrl+PageUp` / `Ctrl+PageDown` | Tab to the left / right |
+| `Ctrl+Shift+PageUp` / `Ctrl+Shift+PageDown` | Move current tab left / right |
+| `Alt+1`–`Alt+9` | Switch to tab 1–8 / last tab |
 | `Ctrl+Tab` | Previously used tab |
 | `Ctrl+X` / `Ctrl+C` / `Ctrl+V` | Cut / copy / paste |
 | `Ctrl+Alt+C` | Copy the location (path) of the selected items |

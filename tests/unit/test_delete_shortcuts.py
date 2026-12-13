@@ -92,19 +92,13 @@ def test_context_menu_actions_have_shortcuts(qapp, temp_dir, monkeypatch):
     fl = tab.file_list
 
     captured_menus = []
-    orig_init = __import__('PyQt6').QtWidgets.QMenu.__init__  # type: ignore
-    orig_exec = __import__('PyQt6').QtWidgets.QMenu.exec  # type: ignore
     from PyQt6.QtWidgets import QMenu  # type: ignore
 
-    def tracking_init(self, *args, **kwargs):  # type: ignore
-        orig_init(self, *args, **kwargs)
-        captured_menus.append(self)
-
     def fake_exec(self, *args, **kwargs):  # type: ignore
+        captured_menus.append(self)
         # Do not block; just return
         return None
 
-    monkeypatch.setattr(QMenu, "__init__", tracking_init)
     monkeypatch.setattr(QMenu, "exec", fake_exec)
 
     # Single selection

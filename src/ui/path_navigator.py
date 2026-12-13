@@ -16,17 +16,19 @@ from pathlib import Path
 from typing import List, Optional, Tuple
 from urllib.parse import unquote, urlparse
 
-from PyQt6.QtCore import QDir, QEvent, QPoint, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QFileSystemModel, QIcon, QKeyEvent
+from PyQt6.QtCore import QCollator, QDir, QEvent, QPoint, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QAction, QFileSystemModel, QGuiApplication, QIcon, QKeyEvent
 from PyQt6.QtWidgets import (QCompleter, QHBoxLayout, QLineEdit, QMenu,
                              QPushButton, QSizePolicy, QToolButton, QToolTip,
                              QWidget)
+
+from ui.style import ICON_SIZE_CHEVRON, SPACING_SM
 
 _CRUMB_STYLE = """
 QPushButton[pathRole] {
     border: 1px solid transparent;
     border-radius: 3px;
-    padding: 3px 7px;
+    padding: 3px 4px;
     margin: 0px;
 }
 QPushButton[pathRole]:hover {
@@ -39,11 +41,32 @@ QPushButton[pathRole="current"] {
 QPushButton[pathRole="trail"] {
     color: palette(placeholder-text);
 }
+QToolButton[crumbSep="true"] {
+    border: 1px solid transparent;
+    border-radius: 3px;
+    padding: 3px 0px;
+    margin: 0px;
+    color: palette(placeholder-text);
+    font-size: 13pt;
+}
+QToolButton[crumbSep="true"]:hover {
+    border: 1px solid palette(mid);
+    background-color: palette(button);
+    color: palette(text);
+}
+QToolButton[crumbSep="true"]::menu-indicator {
+    image: none;
+    width: 0px;
+}
 """
 
 
 def _normalize(path) -> str:
     return os.path.normpath(os.path.abspath(os.path.expanduser(str(path))))
+
+
+def _escape_mnemonic(text: str) -> str:
+    return text.replace("&", "&&")
 
 
 class _CrumbButton(QPushButton):
@@ -71,8 +94,13 @@ class PathNavigator(QWidget):
         self._trail = str(self.current_path)  # deepest path still shown as crumbs
         self.edit_mode = False
         self.error_text = ""
+        self._error_action: Optional[QAction] = None
         self._pending_selection_names: List[str] = []
         self._crumbs: List[Tuple[str, QPushButton]] = []
+        self._separators: List[Optional[QToolButton]] = []
+        self._collator = QCollator()
+        self._collator.setNumericMode(True)
+        self._collator.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
         self.setup_ui()
         self.update_path_display()
 
@@ -161,10 +189,12 @@ class PathNavigator(QWidget):
                 widget.setParent(None)
                 widget.deleteLater()
         self._crumbs = []
+        self._separators = []
         current = str(self.current_path)
+        segments = self._segments()
         reached_current = False
-        for label, path in self._segments():
-            button = _CrumbButton(label)
+        for idx, (label, path) in enumerate(segments):
+            button = _CrumbButton(_escape_mnemonic(label))
             button.setFlat(True)
             button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             button.setToolTip(path)
@@ -180,10 +210,107 @@ class PathNavigator(QWidget):
                     button.setIcon(icon)
             button.clicked.connect(lambda _checked=False, p=path: self.navigate_to_path(p))
             button.middle_clicked.connect(lambda p=path: self.open_in_new_tab_requested.emit(p))
+            button.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            button.customContextMenuRequested.connect(
+                lambda pos, p=path, b=button: self._show_crumb_context_menu(p, b, pos))
             self.button_layout.addWidget(button)
             self._crumbs.append((path, button))
+
+            if idx < len(segments) - 1:
+                next_path = segments[idx + 1][1]
+                sep = self._make_separator_button(path, next_path)
+                self.button_layout.addWidget(sep)
+                self._separators.append(sep)
+            else:
+                self._separators.append(None)
         self.button_layout.addStretch(1)
         self._layout_crumbs()
+
+    @staticmethod
+    def _chevron_icon() -> QIcon:
+        for name in ("arrow-right", "go-next-symbolic", "go-next"):
+            icon = QIcon.fromTheme(name)
+            if not icon.isNull():
+                return icon
+        return QIcon()
+
+    def _make_separator_button(self, parent_path: str, active_child: str) -> QToolButton:
+        """Clickable chevron separator that lists subfolders of ``parent_path``."""
+        sep = QToolButton()
+        sep.setProperty("crumbSep", True)
+        tip = f"Subfolders of {os.path.basename(parent_path) or parent_path}"
+        sep.setToolTip(tip)
+        sep.setAccessibleName(tip)
+        sep.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        sep.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        chevron = self._chevron_icon()
+        if not chevron.isNull():
+            sep.setIcon(chevron)
+            sep.setIconSize(QSize(ICON_SIZE_CHEVRON, ICON_SIZE_CHEVRON))
+            sep.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+            # QToolButton pads its width for a menu indicator even when hidden.
+            sep.setFixedWidth(ICON_SIZE_CHEVRON + SPACING_SM)
+        else:
+            sep.setText("›")
+        menu = QMenu(sep)
+        menu.aboutToShow.connect(
+            lambda m=menu, p=parent_path, active=active_child: self._populate_subfolder_menu(m, p, active))
+        sep.setMenu(menu)
+        return sep
+
+    def _populate_subfolder_menu(self, menu: QMenu, parent_path: str, active_child: str):
+        menu.clear()
+        active_name = os.path.basename(active_child.rstrip(os.sep))
+        subdirs: List[Tuple[str, str]] = []
+        try:
+            with os.scandir(parent_path) as it:
+                for entry in it:
+                    if entry.name.startswith(".") and entry.name != active_name:
+                        continue
+                    try:
+                        if entry.is_dir():
+                            subdirs.append((entry.name, entry.path))
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+        subdirs.sort(key=lambda pair: self._collator.sortKey(pair[0]))
+        if not subdirs:
+            empty = menu.addAction("(No subfolders)")
+            if empty is not None:
+                empty.setEnabled(False)
+            return
+        folder_icon = QIcon.fromTheme("folder")
+        for name, sub_path in subdirs:
+            action = menu.addAction(folder_icon, _escape_mnemonic(name))
+            if action is None:
+                continue
+            if os.path.normpath(sub_path) == os.path.normpath(active_child):
+                font = action.font()
+                font.setBold(True)
+                action.setFont(font)
+            action.triggered.connect(lambda _checked=False, p=sub_path: self.navigate_to_path(p))
+
+    def _show_crumb_context_menu(self, path: str, button: QPushButton, pos):
+        menu = QMenu(self)
+        new_tab = menu.addAction(QIcon.fromTheme("tab-new"), "Open in New &Tab")
+        if new_tab is not None:
+            new_tab.triggered.connect(lambda _checked=False: self.open_in_new_tab_requested.emit(path))
+        copy_loc = menu.addAction(QIcon.fromTheme("edit-copy"), "Copy &Location")
+        if copy_loc is not None:
+            copy_loc.triggered.connect(lambda _checked=False: self._copy_path(path))
+        menu.addSeparator()
+        edit_loc = menu.addAction(QIcon.fromTheme("document-edit"), "&Edit Location")
+        if edit_loc is not None:
+            edit_loc.triggered.connect(lambda _checked=False: self.enter_edit_mode())
+        menu.exec(button.mapToGlobal(pos))
+        menu.deleteLater()
+
+    @staticmethod
+    def _copy_path(path: str):
+        clipboard = QGuiApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(path)
 
     def crumb_paths(self, visible_only: bool = False) -> List[str]:
         return [p for p, b in self._crumbs if not visible_only or not b.isHidden()]
@@ -197,18 +324,19 @@ class PathNavigator(QWidget):
             available = 10 ** 6  # not laid out yet: show everything
         current = str(self.current_path)
         widths = [b.sizeHint().width() for _p, b in self._crumbs]
+        sep_widths = [s.sizeHint().width() if s is not None else 0 for s in self._separators]
         # Always keep the current folder; then add crumbs around it,
         # preferring the ancestors closest to it.
         index = next((i for i, (p, _b) in enumerate(self._crumbs) if p == current), len(self._crumbs) - 1)
         shown = {index}
         used = widths[index]
         lo, hi = index - 1, index + 1
-        while lo >= 0 and used + widths[lo] <= available:
-            used += widths[lo]
+        while lo >= 0 and used + widths[lo] + sep_widths[lo] <= available:
+            used += widths[lo] + sep_widths[lo]
             shown.add(lo)
             lo -= 1
-        while hi < len(self._crumbs) and used + widths[hi] <= available:
-            used += widths[hi]
+        while hi < len(self._crumbs) and used + widths[hi] + sep_widths[hi - 1] <= available:
+            used += widths[hi] + sep_widths[hi - 1]
             shown.add(hi)
             hi += 1
         menu = self.overflow_button.menu()
@@ -217,11 +345,14 @@ class PathNavigator(QWidget):
         hidden_ancestors = []
         for i, (path, button) in enumerate(self._crumbs):
             button.setVisible(i in shown)
+            sep = self._separators[i] if i < len(self._separators) else None
+            if sep is not None:
+                sep.setVisible(i in shown and (i + 1) in shown)
             if i not in shown and i < index:
                 hidden_ancestors.append(path)
         if menu is not None:
             for path in reversed(hidden_ancestors):
-                action = menu.addAction(path)
+                action = menu.addAction(_escape_mnemonic(path))
                 if action is not None:
                     action.triggered.connect(lambda _checked=False, p=path: self.navigate_to_path(p))
         self.overflow_button.setVisible(bool(hidden_ancestors) and not self.edit_mode)
@@ -340,7 +471,15 @@ class PathNavigator(QWidget):
     def _show_error(self, text: str):
         self.error_text = text
         self.path_edit.setToolTip(text)
-        self.path_edit.setStyleSheet("QLineEdit { border: 1px solid palette(highlight); }")
+        if self._error_action is None:
+            icon = QIcon.fromTheme("dialog-warning", QIcon.fromTheme("dialog-error"))
+            if not icon.isNull():
+                self._error_action = self.path_edit.addAction(
+                    icon, QLineEdit.ActionPosition.TrailingPosition)
+                if self._error_action is not None:
+                    self._error_action.setToolTip(text)
+        else:
+            self._error_action.setToolTip(text)
         if self.path_edit.isVisible():
             QToolTip.showText(self.path_edit.mapToGlobal(QPoint(0, self.path_edit.height())),
                               text, self.path_edit)
@@ -349,7 +488,9 @@ class PathNavigator(QWidget):
         if self.error_text:
             self.error_text = ""
             self.path_edit.setToolTip("")
-            self.path_edit.setStyleSheet("")
+            if self._error_action is not None:
+                self.path_edit.removeAction(self._error_action)
+                self._error_action = None
             QToolTip.hideText()
 
     def eventFilter(self, obj, event):  # type: ignore[override]

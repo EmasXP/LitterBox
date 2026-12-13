@@ -20,23 +20,25 @@ import os
 import stat
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from PyQt6.QtCore import (QAbstractTableModel, QCollator, QEvent, QFileInfo,
-                          QMimeData, QMimeDatabase, QModelIndex, QObject,
-                          QPersistentModelIndex, QSize, QSortFilterProxyModel,
-                          QStandardPaths, Qt, QTimer, QUrl, pyqtSignal)
+                          QItemSelection, QItemSelectionModel, QMimeData,
+                          QMimeDatabase, QModelIndex, QObject,
+                          QPersistentModelIndex, QPoint, QSize,
+                          QSortFilterProxyModel, QStandardPaths, Qt, QTimer,
+                          QUrl, pyqtSignal)
 from PyQt6.QtGui import (QColor, QCursor, QDrag, QDragEnterEvent,
                          QDragLeaveEvent, QDragMoveEvent, QDropEvent,
-                         QFontMetrics, QIcon, QKeyEvent, QMouseEvent,
-                         QPainter, QPalette, QPixmap)
+                         QFontMetrics, QGuiApplication, QIcon, QKeyEvent,
+                         QMouseEvent, QPainter, QPalette, QPixmap)
 from PyQt6.QtWidgets import (QAbstractItemView, QApplication,
                              QFileIconProvider, QHeaderView, QLabel, QMenu,
                              QMessageBox, QStyle, QStyledItemDelegate,
                              QStyleOptionViewItem, QTreeView)
 
 from core.application_manager import ApplicationManager, get_application_manager
-from core.clipboard_manager import GNOME_MIME, KDE_CUT_MIME
+from core.clipboard_manager import ClipboardManager, GNOME_MIME, KDE_CUT_MIME
 from core.file_operations import FileOperations
 
 INTERNAL_MIME = "application/x-litterbox-items"
@@ -403,7 +405,7 @@ class DropPayload:
 
 
 class DropIndicatorDelegate(QStyledItemDelegate):
-    """Delegate that highlights the current drop target using native styles."""
+    """Delegate that highlights drop targets and dims items marked for Cut."""
 
     def __init__(self, view):
         super().__init__(view)
@@ -415,6 +417,14 @@ class DropIndicatorDelegate(QStyledItemDelegate):
         if target is not None and target.isValid() and index.row() == target.row():
             opt.state |= QStyle.StateFlag.State_Selected
             opt.state |= QStyle.StateFlag.State_Active
+        entry = self._view.entry_for_index(index)
+        is_cut = bool(entry is not None and self._view.is_path_cut(entry.path))
+        if is_cut and painter is not None:
+            painter.save()
+            painter.setOpacity(0.5)
+            super().paint(painter, opt, index)
+            painter.restore()
+            return
         super().paint(painter, opt, index)
 
 
@@ -465,6 +475,7 @@ class FileListView(QTreeView):
         self._pending_selection_names: List[str] = []
         self._pending_selection_ensure_visible = True
         self._load_error: Optional[str] = None
+        self._cut_paths: Set[str] = set()
 
         from utils.settings import Settings
         self.settings = Settings()
@@ -502,6 +513,7 @@ class FileListView(QTreeView):
         self.setup_connections()
         self.setItemDelegate(DropIndicatorDelegate(self))
         self.restore_column_widths()
+        self._refresh_cut_paths()
         self.installEventFilter(self)
 
     # ------------------------------------------------------------------ setup
@@ -554,6 +566,26 @@ class FileListView(QTreeView):
         for sig in (self.proxy_model.layoutChanged, self.proxy_model.rowsInserted,
                     self.proxy_model.rowsRemoved, self.proxy_model.modelReset):
             sig.connect(self._update_empty_filter_overlay)
+        clipboard = QGuiApplication.clipboard()
+        if clipboard is not None:
+            clipboard.dataChanged.connect(self._refresh_cut_paths)
+
+    def _refresh_cut_paths(self):
+        """Mirror cut files on the system clipboard so they paint dimmed."""
+        clip = ClipboardManager.get_files(require_existing=False)
+        if clip and clip.operation == 'cut':
+            new_cut = {os.path.normpath(os.path.abspath(p)) for p in clip.paths}
+        else:
+            new_cut = set()
+        if new_cut != self._cut_paths:
+            self._cut_paths = new_cut
+            vp = self.viewport()
+            if vp is not None:
+                vp.update()
+
+    def is_path_cut(self, path: str) -> bool:
+        """True if ``path`` is currently cut on the clipboard."""
+        return bool(self._cut_paths) and os.path.normpath(os.path.abspath(path)) in self._cut_paths
 
     # --------------------------------------------------------- column widths
     def _default_widths(self) -> List[int]:
@@ -816,6 +848,19 @@ class FileListView(QTreeView):
         if current.isValid():
             self.scrollTo(current, QAbstractItemView.ScrollHint.EnsureVisible)
 
+    def invert_selection(self):
+        """Toggle selection on every visible row (Ctrl+Shift+A, like Dolphin)."""
+        sel = self.selectionModel()
+        count = self.proxy_model.rowCount()
+        if not sel or count <= 0:
+            return
+        top_left = self.proxy_model.index(0, 0)
+        bottom_right = self.proxy_model.index(count - 1, self.proxy_model.columnCount() - 1)
+        sel.select(
+            QItemSelection(top_left, bottom_right),
+            QItemSelectionModel.SelectionFlag.Toggle | QItemSelectionModel.SelectionFlag.Rows,
+        )
+
     # ------------------------------------------------------------ keyboard
     def eventFilter(self, obj: Optional[QObject], event: Optional[QEvent]):
         """Start the type-ahead filter on plain printable keys."""
@@ -854,6 +899,9 @@ class FileListView(QTreeView):
         if key == Qt.Key.Key_Backspace or (key == Qt.Key.Key_Up and mods & Qt.KeyboardModifier.AltModifier):
             self._request_parent()
             return
+        if key == Qt.Key.Key_Menu or (key == Qt.Key.Key_F10 and mods & Qt.KeyboardModifier.ShiftModifier):
+            self._open_keyboard_context_menu()
+            return
         if key == Qt.Key.Key_Delete:
             selected = self.get_selected_items()
             if selected:
@@ -865,6 +913,19 @@ class FileListView(QTreeView):
         # Arrow keys, Page Up/Down, Home/End (with Shift/Ctrl) are handled
         # natively by QTreeView, including anchor-based range selection.
         super().keyPressEvent(event)
+
+    def _open_keyboard_context_menu(self):
+        """Open the context menu at the focused row (Menu key / Shift+F10)."""
+        vp = self.viewport()
+        current = self.currentIndex()
+        entry = self.entry_for_index(current)
+        if entry is not None and vp is not None:
+            rect = self.visualRect(current)
+            local = QPoint(min(rect.left() + 24, max(0, vp.width() - 1)),
+                           min(rect.bottom(), max(0, vp.height() - 1)))
+            self.context_menu_requested.emit(entry.path, vp.mapToGlobal(local))
+        elif vp is not None:
+            self.background_context_menu_requested.emit(vp.mapToGlobal(QPoint(16, 16)))
 
     def _request_parent(self):
         if not self.current_path:

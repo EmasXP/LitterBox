@@ -19,10 +19,12 @@ import os
 from typing import Optional
 
 from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import (QDialog, QDialogButtonBox, QLabel, QLineEdit,
-                             QVBoxLayout)
+from PyQt6.QtGui import QIcon
+from PyQt6.QtWidgets import (QDialog, QDialogButtonBox, QHBoxLayout, QLabel,
+                             QLineEdit, QVBoxLayout, QWidget)
 
 from core.file_operations import validate_filename
+from ui.style import SPACING_LG, SPACING_MD, SPACING_SM
 
 
 def _selection_span(filename: str) -> tuple[int, int]:
@@ -48,6 +50,8 @@ class NameDialog(QDialog):
         self._original_name = original_name
 
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(SPACING_LG, SPACING_LG, SPACING_LG, SPACING_LG)
+        layout.setSpacing(SPACING_MD)
         prompt_label = QLabel(prompt)
         prompt_label.setWordWrap(True)
         layout.addWidget(prompt_label)
@@ -57,10 +61,18 @@ class NameDialog(QDialog):
         prompt_label.setBuddy(self.line_edit)
         layout.addWidget(self.line_edit)
 
+        self._message_row = QWidget()
+        msg_layout = QHBoxLayout(self._message_row)
+        msg_layout.setContentsMargins(0, 0, 0, 0)
+        msg_layout.setSpacing(SPACING_SM)
+        self._message_icon = QLabel()
+        self._message_icon.setFixedSize(16, 16)
+        msg_layout.addWidget(self._message_icon, 0, Qt.AlignmentFlag.AlignTop)
         self.message_label = QLabel()
         self.message_label.setWordWrap(True)
-        self.message_label.setStyleSheet("color: palette(placeholder-text);")
-        layout.addWidget(self.message_label)
+        msg_layout.addWidget(self.message_label, 1)
+        self._message_row.hide()
+        layout.addWidget(self._message_row)
 
         self.buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
@@ -114,7 +126,20 @@ class NameDialog(QDialog):
         if ok is not None:
             ok.setEnabled(error is None or warning_only)
         self.message_label.setText(error or "")
-        self.message_label.setVisible(bool(error))
+        if error:
+            icon_name = "dialog-information" if warning_only else "dialog-error"
+            icon = QIcon.fromTheme(icon_name)
+            pm = icon.pixmap(16, 16) if not icon.isNull() else None
+            if pm is not None and not pm.isNull():
+                self._message_icon.setPixmap(pm)
+                self._message_icon.show()
+            else:
+                self._message_icon.hide()
+            self.message_label.setStyleSheet(
+                "color: palette(placeholder-text);" if warning_only else "")
+            self._message_row.show()
+        else:
+            self._message_row.hide()
 
     def accept(self):
         error = self.validation_error()

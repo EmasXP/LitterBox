@@ -165,6 +165,29 @@ class DesktopApplication:
         self.hidden = False
         self._parse_desktop_file()
 
+    @classmethod
+    def from_executable(cls, executable_path: str) -> 'DesktopApplication':
+        """Create an ad-hoc application entry for an arbitrary binary."""
+        app = cls.__new__(cls)
+        app.path = executable_path
+        app.desktop_id = ''
+        app.name = os.path.basename(executable_path) or executable_path
+        app.generic_name = executable_path
+        app.comment = executable_path
+        app.exec_command = f"{shlex.quote(executable_path)} %f"
+        app.icon = 'application-x-executable'
+        app.mime_types = []
+        app.categories = []
+        app.no_display = False
+        app.hidden = False
+        app.terminal = False
+        app.try_exec = ''
+        app.working_dir = ''
+        app.only_show_in = []
+        app.not_show_in = []
+        app.app_type = 'Application'
+        return app
+
     def _parse_desktop_file(self):
         entry = parse_ini_groups(self.path).get('Desktop Entry')
         if not entry:

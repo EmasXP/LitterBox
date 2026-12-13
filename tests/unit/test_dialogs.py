@@ -113,7 +113,7 @@ def test_invalid_name_message_keeps_case(qapp, tmp_path):
 
 # ----------------------------------------------------------------- open with
 
-def _app(name, path, desktop_id=None):
+def _app(name, path, desktop_id=None, categories=()):
     app = MagicMock()
     app.name = name
     app.path = path
@@ -121,6 +121,7 @@ def _app(name, path, desktop_id=None):
     app.icon = ""
     app.comment = ""
     app.generic_name = ""
+    app.categories = list(categories)
     return app
 
 
@@ -128,9 +129,9 @@ def test_open_with_filter_show_all_and_set_default(qapp, tmp_path):
     from ui import application_selection_dialog as mod
     f = tmp_path / "a.txt"
     f.write_text("x")
-    kate = _app("Kate", "/apps/kde/kate.desktop", "kde-kate.desktop")
-    gedit = _app("Gedit", "/apps/gedit.desktop")
-    gimp = _app("GIMP", "/apps/gimp.desktop")
+    kate = _app("Kate", "/apps/kde/kate.desktop", "kde-kate.desktop", ["Utility", "TextEditor"])
+    gedit = _app("Gedit", "/apps/gedit.desktop", categories=["Utility"])
+    gimp = _app("GIMP", "/apps/gimp.desktop", categories=["Graphics"])
     mgr = MagicMock()
     mgr.get_mime_type.return_value = "text/plain"
     mgr.mime_comment.return_value = "plain text document"
@@ -144,15 +145,17 @@ def test_open_with_filter_show_all_and_set_default(qapp, tmp_path):
         assert names == ["Kate (default)", "Gedit"], "no fake separator rows"
         assert not dlg.set_default_btn.isEnabled()
         dlg.show_all_cb.setChecked(True)
-        names = [dlg.app_list.item(i).text() for i in range(dlg.app_list.count())]
-        assert names == ["Kate (default)", "Gedit", "GIMP"]
+        assert dlg.view_stack.currentWidget() is dlg.category_tree
+        top_labels = [dlg.category_tree.topLevelItem(i).text(0)
+                      for i in range(dlg.category_tree.topLevelItemCount())]
+        assert top_labels == ["Recommended (2)", "Graphics (1)"]
         dlg.search_edit.setText("gi")
         assert dlg.get_selected_application() is gimp
         assert dlg.set_default_btn.isEnabled()
         dlg.set_as_default()
         mgr.set_default_application_for_file.assert_called_with(str(f), "gimp.desktop")
         dlg.search_edit.setText("kat")
-        dlg.app_list.setCurrentRow(0)
+        assert dlg.get_selected_application() is kate
         got = []
         dlg.application_selected.connect(got.append)
         dlg.open_with_selected()

@@ -288,6 +288,7 @@ class FileTransferTask(_TaskBase):
         self.conflict_callback = conflict_callback
         self._apply_all_overwrite = False
         self._apply_all_skip = False
+        self._apply_all_rename = False
         verb = "Moving" if move else "Copying"
         count = len(self.sources)
         what = f"“{os.path.basename(self.sources[0])}”" if count == 1 else f"{count} items"
@@ -405,6 +406,9 @@ class FileTransferTask(_TaskBase):
         except OSError:
             type_mismatch = False
 
+        if self._apply_all_rename:
+            return suggest_rename(dest)
+
         if not type_mismatch:
             if self._apply_all_overwrite:
                 return dest
@@ -422,6 +426,8 @@ class FileTransferTask(_TaskBase):
                 self._apply_all_overwrite = True
             return dest
         if decision.action == 'rename':
+            if decision.apply_all:
+                self._apply_all_rename = True
             new_path = decision.new_path or suggest_rename(dest)
             # SECURITY: confine the renamed target to dest.parent to prevent
             # path traversal via a crafted name (e.g. '../../etc/passwd').

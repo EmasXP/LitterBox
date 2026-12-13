@@ -16,11 +16,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
 
-from PyQt6.QtCore import QObject, Qt, pyqtSignal
+from PyQt6.QtCore import QMimeDatabase, QObject, Qt, pyqtSignal
+from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-                             QFormLayout, QGridLayout, QGroupBox, QHBoxLayout,
-                             QLabel, QMessageBox, QPushButton, QSizePolicy,
-                             QSpacerItem, QTabWidget, QVBoxLayout, QWidget)
+                             QFileIconProvider, QFormLayout, QGridLayout,
+                             QGroupBox, QHBoxLayout, QLabel, QMessageBox,
+                             QPushButton, QSizePolicy, QSpacerItem, QTabWidget,
+                             QVBoxLayout, QWidget)
 
 from core.application_manager import (DesktopApplication,
                                       get_application_manager)
@@ -179,12 +181,68 @@ class PropertiesDialog(QDialog):
                 kind = "File"
         return f"Link to {kind.lower()}" if info.get('is_symlink') else kind
 
+    def _item_icon(self) -> QIcon:
+        """Themed icon for this file or folder (48px header)."""
+        info = self.file_info
+        if info.get('is_dir'):
+            for name in ('folder', 'inode-directory'):
+                icon = QIcon.fromTheme(name)
+                if not icon.isNull():
+                    return icon
+            return QFileIconProvider().icon(QFileIconProvider.IconType.Folder)
+        mime = info.get('mime_type') or ''
+        candidates = []
+        if mime:
+            candidates.append(mime.replace('/', '-'))
+            try:
+                generic = QMimeDatabase().mimeTypeForName(mime).genericIconName()
+                if generic:
+                    candidates.append(generic)
+            except Exception:
+                pass
+            major = mime.split('/', 1)[0]
+            candidates.append({
+                'text': 'text-x-generic', 'image': 'image-x-generic',
+                'audio': 'audio-x-generic', 'video': 'video-x-generic',
+            }.get(major, 'application-octet-stream'))
+        candidates.append('text-x-generic')
+        for name in candidates:
+            icon = QIcon.fromTheme(name)
+            if not icon.isNull():
+                return icon
+        return QFileIconProvider().icon(QFileIconProvider.IconType.File)
+
     def create_general_tab(self, tab_widget):
         general_widget = QWidget()
         layout = QVBoxLayout(general_widget)
         layout.setContentsMargins(SPACING_MD, SPACING_MD, SPACING_MD, SPACING_MD)
         layout.setSpacing(SPACING_MD)
         info = self.file_info
+
+        # KDE KPropertiesDialog-style header: large icon + name + type subtitle.
+        header_row = QHBoxLayout()
+        header_row.setSpacing(SPACING_MD)
+        self.icon_label = QLabel()
+        self.icon_label.setFixedSize(48, 48)
+        self.icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        pixmap = self._item_icon().pixmap(48, 48)
+        if not pixmap.isNull():
+            self.icon_label.setPixmap(pixmap)
+        header_row.addWidget(self.icon_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        title_box = QVBoxLayout()
+        title_box.setSpacing(2)
+        name_heading = self._value_label(info['name'])
+        heading_font = name_heading.font()
+        heading_font.setBold(True)
+        heading_font.setPointSize(max(heading_font.pointSize() + 1, 10))
+        name_heading.setFont(heading_font)
+        title_box.addWidget(name_heading)
+        subtitle = QLabel(self._type_text())
+        subtitle.setStyleSheet("color: palette(placeholder-text);")
+        subtitle.setTextFormat(Qt.TextFormat.PlainText)
+        title_box.addWidget(subtitle)
+        header_row.addLayout(title_box, 1)
+        layout.addLayout(header_row)
 
         info_group = QGroupBox("Information")
         form = QFormLayout(info_group)
@@ -247,6 +305,11 @@ class PropertiesDialog(QDialog):
             outer.addWidget(form_widget)
             row = QHBoxLayout()
             row.setContentsMargins(SPACING_MD, 0, SPACING_MD, SPACING_MD)
+            row.setSpacing(SPACING_SM)
+            self.other_app_btn = QPushButton("&Other…")
+            self.other_app_btn.setToolTip("Choose from all installed applications")
+            self.other_app_btn.clicked.connect(self._choose_other_application)
+            row.addWidget(self.other_app_btn)
             row.addStretch()
             self.apply_app_btn = QPushButton("Set as Default")
             self.apply_app_btn.setEnabled(False)
@@ -257,7 +320,7 @@ class PropertiesDialog(QDialog):
             layout.addWidget(open_with_group)
 
         layout.addItem(QSpacerItem(20, 40, QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Expanding))
-        tab_widget.addTab(general_widget, "General")
+        tab_widget.addTab(general_widget, "&General")
 
     @staticmethod
     def _user_name(uid: int) -> str:
@@ -324,6 +387,25 @@ class PropertiesDialog(QDialog):
                 text += ", " + _plural(self._folder_count, "folder")
             self.file_count_label.setText(text)
 
+    @staticmethod
+    def _format_permissions(info: dict) -> str:
+        symbolic = info.get('permissions', '')
+        mode = info.get('mode')
+        if isinstance(mode, int):
+            return f"{symbolic} ({stat.S_IMODE(mode):04o})"
+        return symbolic
+
+    def _can_edit_permissions(self) -> tuple[bool, Optional[str]]:
+        """True if the current user can chmod this path; else (False, owner_name)."""
+        try:
+            st = os.stat(self.file_path)
+        except OSError:
+            return False, None
+        euid = os.geteuid()
+        if euid == 0 or st.st_uid == euid:
+            return True, None
+        return False, self._user_name(st.st_uid)
+
     # --------------------------------------------------------- permissions
     def create_permissions_tab(self, tab_widget):
         widget = QWidget()
@@ -334,9 +416,12 @@ class PropertiesDialog(QDialog):
         current = QGroupBox("Current Permissions")
         current_form = QFormLayout(current)
         self._style_form(current_form)
-        self.permissions_label = self._value_label(self.file_info['permissions'])
+        self.permissions_label = self._value_label(self._format_permissions(self.file_info))
         current_form.addRow("Permissions:", self.permissions_label)
         layout.addWidget(current)
+
+        can_edit, owner_name = self._can_edit_permissions()
+        self._can_chmod = can_edit
 
         group = QGroupBox("Edit Permissions")
         grid = QGridLayout(group)
@@ -348,13 +433,14 @@ class PropertiesDialog(QDialog):
             for col, what in enumerate(("read", "write", "execute"), 1):
                 cb = QCheckBox()
                 cb.setAccessibleName(f"{label.rstrip(':')} {what}")
+                cb.setEnabled(can_edit)
                 grid.addWidget(cb, row, col)
                 setattr(self, f"{who}_{what}_cb", cb)
                 self._perm_boxes[(who, what)] = cb
                 cb.toggled.connect(self._update_permission_button)
         layout.addWidget(group)
 
-        self.apply_perm_btn = QPushButton("Apply Permissions")
+        self.apply_perm_btn = QPushButton("&Apply Permissions")
         self.apply_perm_btn.setEnabled(False)
         self.apply_perm_btn.clicked.connect(self.apply_permissions)
         row = QHBoxLayout()
@@ -362,13 +448,19 @@ class PropertiesDialog(QDialog):
         row.addWidget(self.apply_perm_btn)
         layout.addLayout(row)
 
+        if not can_edit and owner_name:
+            owner_note = QLabel(f"Only the owner (“{owner_name}”) can change permissions.")
+            owner_note.setWordWrap(True)
+            owner_note.setStyleSheet("color: palette(placeholder-text);")
+            layout.addWidget(owner_note)
+
         if self.file_info.get('is_symlink'):
             note = QLabel("Permissions of symbolic links cannot be changed; "
                           "these are the permissions of the link target.")
             note.setWordWrap(True)
             layout.addWidget(note)
         layout.addStretch()
-        tab_widget.addTab(widget, "Permissions")
+        tab_widget.addTab(widget, "&Permissions")
 
     _BITS = {
         ("owner", "read"): stat.S_IRUSR, ("owner", "write"): stat.S_IWUSR, ("owner", "execute"): stat.S_IXUSR,
@@ -399,6 +491,9 @@ class PropertiesDialog(QDialog):
             return None
 
     def _update_permission_button(self, *_):
+        if not getattr(self, '_can_chmod', True):
+            self.apply_perm_btn.setEnabled(False)
+            return
         current = self._current_mode()
         changed = current is not None and (current & 0o777) != self._selected_mode_bits()
         self.apply_perm_btn.setEnabled(changed)
@@ -422,7 +517,7 @@ class PropertiesDialog(QDialog):
         if refreshed:
             refreshed['mime_type'] = self.file_info.get('mime_type')
             self.file_info = refreshed
-            self.permissions_label.setText(refreshed['permissions'])
+            self.permissions_label.setText(self._format_permissions(refreshed))
         self.load_data()
 
     # ----------------------------------------------------- default app
@@ -458,6 +553,21 @@ class PropertiesDialog(QDialog):
             return None
         app = self.open_with_combo.currentData()
         return app if app is not None and not isinstance(app, str) else None
+
+    def _choose_other_application(self):
+        """Open the full ApplicationSelectionDialog to pick/set another default."""
+        from ui.application_selection_dialog import ApplicationSelectionDialog
+        dlg = ApplicationSelectionDialog(self.file_path, self)
+        dlg.default_changed.connect(lambda _app: self.populate_open_with_applications())
+        dlg.application_selected.connect(self._on_other_application_picked)
+        dlg.exec()
+        dlg.deleteLater()
+
+    def _on_other_application_picked(self, app: DesktopApplication):
+        desktop_id = getattr(app, 'desktop_id', '')
+        if desktop_id:
+            if self.app_manager.set_default_application_for_file(self.file_path, desktop_id):
+                self.populate_open_with_applications()
 
     def apply_changes(self):
         if not self.file_info.get('is_file'):

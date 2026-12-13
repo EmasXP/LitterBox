@@ -148,3 +148,30 @@ def test_deep_path_never_pushes_bar_out_of_toolbar(qapp, qtbot, tmp_path):
     assert nav.sizeHint().width() < 200
     assert nav.isVisible() and nav.width() > 100
     assert str(deep) in nav.crumb_paths(visible_only=True)
+
+
+def test_separator_uses_chevron_icon_when_available_and_falls_back_to_text(nav, tmp_path, monkeypatch):
+    from PyQt6.QtGui import QIcon, QPixmap
+    from ui.style import ICON_SIZE_CHEVRON, SPACING_SM
+
+    deep = tmp_path / "a" / "b"
+    deep.mkdir(parents=True)
+
+    # Fallback: no theme icon available -> uses text chevron
+    monkeypatch.setattr(PathNavigator, "_chevron_icon", staticmethod(lambda: QIcon()))
+    nav.set_path(deep)
+    sep = nav._separators[-2]
+    assert sep is not None
+    assert sep.icon().isNull()
+    assert sep.text() == "›"
+
+    # With a themed icon -> icon-only, compact fixed width
+    pm = QPixmap(16, 16)
+    pm.fill()
+    monkeypatch.setattr(PathNavigator, "_chevron_icon", staticmethod(lambda: QIcon(pm)))
+    nav.set_path(deep)
+    sep = nav._separators[-2]
+    assert sep is not None
+    assert not sep.icon().isNull()
+    assert sep.width() == ICON_SIZE_CHEVRON + SPACING_SM
+    assert sep.iconSize().width() == ICON_SIZE_CHEVRON

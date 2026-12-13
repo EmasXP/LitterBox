@@ -21,6 +21,37 @@ from PyQt6.QtWidgets import (QCheckBox, QDialog, QFormLayout, QHBoxLayout,
 
 from core.file_operations import FileOperations, validate_filename
 from core.file_transfer import split_extension, suggest_rename
+from ui.style import SPACING_LG, SPACING_MD, SPACING_SM
+
+
+def _compare_files(source: Optional[Path], existing: Optional[Path]) -> str:
+    """Short plain-English comparison of two regular files (like KDE's RenameDialog)."""
+    if source is None or existing is None:
+        return ""
+    try:
+        src_st = os.lstat(source)
+        dst_st = os.lstat(existing)
+    except OSError:
+        return ""
+    if source.is_dir() or existing.is_dir():
+        return ""
+    dt = src_st.st_mtime - dst_st.st_mtime
+    ds = src_st.st_size - dst_st.st_size
+    if abs(dt) < 1.0 and ds == 0:
+        return "Both files have the same size and modification time."
+    parts = []
+    if abs(dt) >= 1.0:
+        parts.append("newer" if dt > 0 else "older")
+    if ds != 0:
+        parts.append("larger" if ds > 0 else "smaller")
+    if not parts:
+        return ""
+    joined = " and ".join(parts)
+    if abs(dt) < 1.0:
+        return f"The replacement is {joined} (same modification time)."
+    if ds == 0:
+        return f"The replacement is {joined} (same size)."
+    return f"The replacement is {joined} than the existing file."
 
 
 def _describe(path: Optional[Path]) -> str:
@@ -72,6 +103,8 @@ class ConflictDialog(QDialog):
     # ----------------------------------------------------------------- UI
     def _build_ui(self, filename: str):
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(SPACING_LG, SPACING_LG, SPACING_LG, SPACING_LG)
+        layout.setSpacing(SPACING_MD)
         kind = "folder" if self._dst_is_dir else "file"
         header = QLabel(f"A {kind} named “{filename}” already exists here.")
         header.setWordWrap(True)
@@ -97,9 +130,21 @@ class ConflictDialog(QDialog):
 
         if self._source_path and self._existing_path:
             details = QFormLayout()
+            details.setHorizontalSpacing(SPACING_MD)
+            details.setVerticalSpacing(SPACING_SM)
             details.addRow("Existing:", self._muted(_describe(self._existing_path)))
             details.addRow("Replacement:", self._muted(_describe(self._source_path)))
             layout.addLayout(details)
+            comparison = _compare_files(self._source_path, self._existing_path)
+            if comparison:
+                self.comparison_label = QLabel(comparison)
+                self.comparison_label.setWordWrap(True)
+                self.comparison_label.setStyleSheet("color: palette(placeholder-text);")
+                layout.addWidget(self.comparison_label)
+            else:
+                self.comparison_label = None
+        else:
+            self.comparison_label = None
 
         self.tabs = QTabWidget()
         layout.addWidget(self.tabs)
@@ -107,11 +152,24 @@ class ConflictDialog(QDialog):
         # Rename tab
         rename_page = QWidget()
         r_layout = QVBoxLayout(rename_page)
+        r_layout.setContentsMargins(SPACING_MD, SPACING_MD, SPACING_MD, SPACING_MD)
+        r_layout.setSpacing(SPACING_SM)
         form_layout = QFormLayout()
         form_layout.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        self._suggestion_counter = 1
+        name_row = QHBoxLayout()
+        name_row.setSpacing(SPACING_SM)
         self.rename_edit = QLineEdit(self._suggest_initial_rename(filename))
         self.rename_edit.setAccessibleName("New name")
-        form_layout.addRow("New name:", self.rename_edit)
+        name_row.addWidget(self.rename_edit, 1)
+        self.suggest_btn = QPushButton("S&uggest New Name")
+        suggest_icon = QIcon.fromTheme("view-refresh")
+        if not suggest_icon.isNull():
+            self.suggest_btn.setIcon(suggest_icon)
+        self.suggest_btn.setToolTip("Generate an unused file name")
+        self.suggest_btn.clicked.connect(self._suggest_next_name)
+        name_row.addWidget(self.suggest_btn)
+        form_layout.addRow("New name:", name_row)
         r_layout.addLayout(form_layout)
         self.name_conflict_warning = QLabel()
         self.name_conflict_warning.setWordWrap(True)
@@ -144,16 +202,16 @@ class ConflictDialog(QDialog):
             self.tabs.setTabToolTip(self._overwrite_tab_index,
                                     "A file and a folder cannot be merged.")
 
-        self.apply_all_cb = QCheckBox("Do this for all remaining conflicts")
-        self.apply_all_cb.setToolTip("Applies to Skip and to Overwrite/Merge.")
+        self.apply_all_cb = QCheckBox("Do this for &all remaining conflicts")
+        self.apply_all_cb.setToolTip("Applies to Rename (auto-rename), Overwrite/Merge, and Skip.")
         layout.addWidget(self.apply_all_cb)
 
         btn_row = QHBoxLayout()
-        self.cancel_btn = QPushButton("Cancel")
+        self.cancel_btn = QPushButton("&Cancel")
         self.cancel_btn.setToolTip("Stop the whole transfer")
         btn_row.addWidget(self.cancel_btn)
         btn_row.addStretch(1)
-        self.skip_btn = QPushButton("Skip")
+        self.skip_btn = QPushButton("&Skip")
         self.ok_btn = QPushButton("Rename")
         self.ok_btn.setDefault(True)
         btn_row.addWidget(self.skip_btn)
@@ -186,6 +244,27 @@ class ConflictDialog(QDialog):
             return suggest_rename(self._existing_path.parent / filename).name
         stem, ext = split_extension(filename)
         return f"{stem} (1){ext}" if stem else filename
+
+    def _suggest_next_name(self):
+        """Generate another unused name (cycles past the current text)."""
+        current = self.rename_edit.text().strip()
+        if self._existing_path is not None:
+            candidate = suggest_rename(self._existing_path.parent / self._original_name,
+                                       start=self._suggestion_counter).name
+            while candidate == current:
+                self._suggestion_counter += 1
+                candidate = suggest_rename(self._existing_path.parent / self._original_name,
+                                           start=self._suggestion_counter).name
+            self._suggestion_counter += 1
+        else:
+            stem, ext = split_extension(self._original_name)
+            self._suggestion_counter += 1
+            candidate = f"{stem} ({self._suggestion_counter}){ext}" if stem else self._original_name
+        self.rename_edit.setText(candidate)
+        self.rename_edit.setFocus()
+        stem, _ext = split_extension(candidate)
+        if stem:
+            self.rename_edit.setSelection(0, len(stem))
 
     def _format_size(self, n: int) -> str:  # kept for API compatibility
         return FileOperations.format_size(n)
@@ -237,6 +316,7 @@ class ConflictDialog(QDialog):
                 return  # defence in depth
             self.decision = 'rename'
             self.new_name = name
+            self.apply_all = self.apply_all_cb.isChecked()
         else:
             self.decision = 'overwrite'
             self.apply_all = self.apply_all_cb.isChecked()
