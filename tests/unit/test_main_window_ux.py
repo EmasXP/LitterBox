@@ -198,3 +198,14 @@ def test_close_with_running_transfer_asks(window, monkeypatch):
     window.closeEvent(ev)
     assert not ev.isAccepted() and not FakeTask.cancelled
     window.transfer_manager._tasks.clear()
+
+
+def test_middle_click_on_tab_closes_it(window, tree):
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtTest import QTest
+    window.add_new_tab(str(tree / "a"))
+    window.show()
+    bar = window.tab_widget.tabBar()
+    second = window.tab_widget.widget(1)
+    QTest.mouseClick(bar, Qt.MouseButton.MiddleButton, pos=bar.tabRect(0).center())
+    assert window.tab_widget.count() == 1 and window.tab_widget.widget(0) is second
