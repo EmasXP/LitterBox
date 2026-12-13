@@ -1,182 +1,369 @@
 """
-Application manager for handling MIME types and desktop applications
+Desktop applications, MIME types and default-application resolution.
+
+Implements the relevant freedesktop.org specifications directly instead of
+spawning helper processes for every lookup:
+
+- Desktop Entry Specification: parsing, localized names, ``Exec`` field
+  codes, ``Terminal``, ``TryExec``, ``OnlyShowIn``/``NotShowIn``, ``Path``
+- Desktop file IDs and XDG data-dir precedence (user entries override
+  system entries with the same ID)
+- MIME Applications Associations (``mimeapps.list``, including
+  desktop-specific ``$desktop-mimeapps.list`` files)
+- MIME detection through ``QMimeDatabase`` (the shared-mime-info database,
+  which is also what ``xdg-mime``/``kmimetypefinder`` consult)
+
+Use :func:`get_application_manager` to share one cached instance.
 """
-import subprocess
-import os
-from pathlib import Path
-import configparser
-import mimetypes
-import re
-from typing import List, Dict, Optional, Tuple, Iterable
+from __future__ import annotations
+
 import glob
+import mimetypes
+import os
+import re
+import shlex
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional, Tuple
+
+from core import terminal
+
+try:  # QtCore is always available in the app; keep the module importable without it.
+    from PyQt6.QtCore import QMimeDatabase
+except Exception:  # pragma: no cover
+    QMimeDatabase = None  # type: ignore[assignment]
+
+
+# ---------------------------------------------------------------------------
+# XDG base directories
+# ---------------------------------------------------------------------------
+def _env_dirs(var: str, default: str) -> List[str]:
+    value = os.environ.get(var) or default
+    return [d for d in value.split(':') if d]
+
+
+def xdg_config_home() -> str:
+    return os.environ.get('XDG_CONFIG_HOME') or os.path.join(os.path.expanduser('~'), '.config')
+
+
+def xdg_data_home() -> str:
+    return os.environ.get('XDG_DATA_HOME') or os.path.join(os.path.expanduser('~'), '.local', 'share')
+
+
+def xdg_config_dirs() -> List[str]:
+    return _env_dirs('XDG_CONFIG_DIRS', '/etc/xdg')
+
+
+def xdg_data_dirs() -> List[str]:
+    return _env_dirs('XDG_DATA_DIRS', '/usr/local/share:/usr/share')
+
+
+def current_desktops() -> List[str]:
+    return [d for d in os.environ.get('XDG_CURRENT_DESKTOP', '').split(':') if d]
+
+
+def _locale_candidates() -> List[str]:
+    """Locale keys to try for ``Name[...]``, most specific first."""
+    langs: List[str] = []
+    language = os.environ.get('LANGUAGE', '')
+    for var in ('LC_ALL', 'LC_MESSAGES', 'LANG'):
+        if os.environ.get(var):
+            langs.append(os.environ[var])
+            break
+    if language:
+        langs = language.split(':') + langs
+    result: List[str] = []
+    for lang in langs:
+        lang = lang.split('.')[0].split('@')[0]
+        if not lang or lang in ('C', 'POSIX'):
+            continue
+        for candidate in (lang, lang.split('_')[0]):
+            if candidate not in result:
+                result.append(candidate)
+    return result
+
+
+def _unescape(value: str) -> str:
+    """Undo Desktop Entry string escapes (\\s, \\n, \\t, \\r, \\\\)."""
+    if '\\' not in value:
+        return value
+    out = []
+    i = 0
+    mapping = {'s': ' ', 'n': '\n', 't': '\t', 'r': '\r', '\\': '\\'}
+    while i < len(value):
+        c = value[i]
+        if c == '\\' and i + 1 < len(value) and value[i + 1] in mapping:
+            out.append(mapping[value[i + 1]])
+            i += 2
+            continue
+        out.append(c)
+        i += 1
+    return ''.join(out)
+
+
+def _split_list(value: str) -> List[str]:
+    return [item.strip() for item in value.split(';') if item.strip()]
+
+
+def _parse_bool(value: str) -> bool:
+    return value.strip().lower() in ('true', '1', 'yes')
+
+
+def parse_ini_groups(path: str) -> Dict[str, Dict[str, str]]:
+    """Parse a freedesktop-style ini file into ``{group: {key: value}}``.
+
+    Tolerant: duplicate keys keep the first value, malformed lines are
+    ignored and keys keep their case (``configparser`` would lowercase them).
+    """
+    groups: Dict[str, Dict[str, str]] = {}
+    current: Optional[Dict[str, str]] = None
+    try:
+        with open(path, 'r', encoding='utf-8', errors='replace') as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith('#'):
+                    continue
+                if line.startswith('[') and line.endswith(']'):
+                    current = groups.setdefault(line[1:-1], {})
+                    continue
+                if current is None or '=' not in line:
+                    continue
+                key, value = line.split('=', 1)
+                key = key.strip()
+                if key not in current:
+                    current[key] = value.strip()
+    except OSError:
+        pass
+    return groups
 
 
 class DesktopApplication:
-    """Represents a desktop application"""
+    """Represents a desktop application (one ``.desktop`` file)."""
 
-    def __init__(self, desktop_file_path: str):
+    # Class-level defaults so instances built without parsing (tests,
+    # object.__new__) still have every attribute.
+    desktop_id = ''
+    comment = ''
+    generic_name = ''
+    terminal = False
+    try_exec = ''
+    working_dir = ''
+    only_show_in: List[str] = []
+    not_show_in: List[str] = []
+    app_type = 'Application'
+
+    def __init__(self, desktop_file_path: str, desktop_id: str = ''):
         self.path = desktop_file_path
+        self.desktop_id = desktop_id or os.path.basename(desktop_file_path)
         self.name = ""
         self.exec_command = ""
         self.icon = ""
-        self.mime_types = []
-        self.categories = []
+        self.mime_types: List[str] = []
+        self.categories: List[str] = []
         self.no_display = False
         self.hidden = False
-
         self._parse_desktop_file()
 
     def _parse_desktop_file(self):
-        """Parse the .desktop file"""
-        try:
-            config = configparser.ConfigParser(interpolation=None, strict=False)
-            # Read with UTF-8 encoding and handle special characters
-            config.read(self.path, encoding='utf-8')
+        entry = parse_ini_groups(self.path).get('Desktop Entry')
+        if not entry:
+            return
 
-            if 'Desktop Entry' not in config:
-                return
+        def localized(key: str) -> str:
+            for loc in _locale_candidates():
+                value = entry.get(f'{key}[{loc}]')
+                if value:
+                    return _unescape(value)
+            return _unescape(entry.get(key, ''))
 
-            entry = config['Desktop Entry']
+        self.app_type = entry.get('Type', 'Application')
+        self.name = localized('Name')
+        self.generic_name = localized('GenericName')
+        self.comment = localized('Comment')
+        self.exec_command = _unescape(entry.get('Exec', ''))
+        self.icon = _unescape(entry.get('Icon', ''))
+        self.try_exec = _unescape(entry.get('TryExec', ''))
+        self.working_dir = _unescape(entry.get('Path', ''))
+        self.terminal = _parse_bool(entry.get('Terminal', 'false'))
+        self.no_display = _parse_bool(entry.get('NoDisplay', 'false'))
+        self.hidden = _parse_bool(entry.get('Hidden', 'false'))
+        self.mime_types = _split_list(entry.get('MimeType', ''))
+        self.categories = _split_list(entry.get('Categories', ''))
+        self.only_show_in = _split_list(entry.get('OnlyShowIn', ''))
+        self.not_show_in = _split_list(entry.get('NotShowIn', ''))
 
-            self.name = entry.get('Name', '')
-            self.exec_command = entry.get('Exec', '')
-            self.icon = entry.get('Icon', '')
-
-            # Handle boolean fields more carefully
-            try:
-                self.no_display = entry.getboolean('NoDisplay', False)
-            except ValueError:
-                self.no_display = entry.get('NoDisplay', '').lower() in ['true', '1', 'yes']
-
-            try:
-                self.hidden = entry.getboolean('Hidden', False)
-            except ValueError:
-                self.hidden = entry.get('Hidden', '').lower() in ['true', '1', 'yes']
-
-            # Parse MIME types
-            mime_types_str = entry.get('MimeType', '')
-            if mime_types_str:
-                self.mime_types = [mt.strip() for mt in mime_types_str.split(';') if mt.strip()]
-
-            # Parse categories
-            categories_str = entry.get('Categories', '')
-            if categories_str:
-                self.categories = [cat.strip() for cat in categories_str.split(';') if cat.strip()]
-
-        except (configparser.DuplicateOptionError, configparser.Error):
-            # Handle parsing errors by parsing manually
-            self._parse_desktop_file_manual()
-        except Exception as e:
-            # If parsing fails, leave fields empty
-            # Suppress common parsing errors for invalid desktop files
-            pass
-
-    def _parse_desktop_file_manual(self):
-        """Manual parsing for problematic desktop files"""
-        try:
-            with open(self.path, 'r', encoding='utf-8') as f:
-                lines = f.readlines()
-
-            in_desktop_entry = False
-            for line in lines:
-                line = line.strip()
-
-                if line == '[Desktop Entry]':
-                    in_desktop_entry = True
-                    continue
-                elif line.startswith('[') and line.endswith(']'):
-                    in_desktop_entry = False
-                    continue
-
-                if not in_desktop_entry or not line or line.startswith('#'):
-                    continue
-
-                if '=' not in line:
-                    continue
-
-                key, value = line.split('=', 1)
-                key = key.strip()
-                value = value.strip()
-
-                if key == 'Name' and not self.name:
-                    self.name = value
-                elif key == 'Exec' and not self.exec_command:
-                    self.exec_command = value
-                elif key == 'Icon' and not self.icon:
-                    self.icon = value
-                elif key == 'NoDisplay' and not hasattr(self, '_no_display_set'):
-                    self.no_display = value.lower() in ['true', '1', 'yes']
-                    self._no_display_set = True
-                elif key == 'Hidden' and not hasattr(self, '_hidden_set'):
-                    self.hidden = value.lower() in ['true', '1', 'yes']
-                    self._hidden_set = True
-                elif key == 'MimeType' and not self.mime_types:
-                    self.mime_types = [mt.strip() for mt in value.split(';') if mt.strip()]
-                elif key == 'Categories' and not self.categories:
-                    self.categories = [cat.strip() for cat in value.split(';') if cat.strip()]
-
-        except Exception:
-            # If manual parsing also fails, leave fields empty
-            pass
+    # Kept for backward compatibility with older callers.
+    def _parse_desktop_file_manual(self):  # pragma: no cover
+        self._parse_desktop_file()
 
     def can_handle_mime_type(self, mime_type: str) -> bool:
         """Check if this application can handle the given MIME type"""
         return mime_type in self.mime_types
 
+    def is_installed(self) -> bool:
+        """False when ``TryExec`` names a program that is not installed."""
+        if not self.try_exec:
+            return True
+        if os.path.isabs(self.try_exec):
+            return os.access(self.try_exec, os.X_OK)
+        return shutil.which(self.try_exec) is not None
+
+    def shown_in_current_desktop(self) -> bool:
+        desktops = current_desktops()
+        if self.only_show_in and desktops and not set(self.only_show_in) & set(desktops):
+            return False
+        if self.not_show_in and set(self.not_show_in) & set(desktops):
+            return False
+        return True
+
     def should_be_visible(self) -> bool:
-        """Check if this application should be visible in menus"""
-        return bool(not self.hidden and self.name and self.exec_command)
+        """Check if this application should be offered to the user."""
+        return bool(
+            not self.hidden
+            and self.name
+            and self.exec_command
+            and self.app_type == 'Application'
+            and self.shown_in_current_desktop()
+            and self.is_installed()
+        )
+
+    def get_command(self, files: List[str]) -> List[str]:
+        """Expand the ``Exec`` line for ``files`` into an argv list.
+
+        The Exec line is tokenized first and field codes are substituted
+        afterwards, so file names are never subject to quote parsing.
+        Files are appended when the Exec line has no file field code.
+        """
+        if not self.exec_command:
+            return []
+        try:
+            tokens = shlex.split(self.exec_command)
+        except ValueError:
+            tokens = self.exec_command.split()
+
+        used_files = False
+        argv: List[str] = []
+        first = files[0] if files else ''
+
+        def inline(match: 're.Match[str]') -> str:
+            nonlocal used_files
+            code = match.group(1)
+            if code in 'fFuU':
+                used_files = True
+                return first
+            if code == 'c':
+                return self.name
+            if code == 'k':
+                return self.path
+            if code == '%':
+                return '%'
+            return ''  # %i inline, deprecated %d %D %n %N %v %m and unknown
+
+        for tok in tokens:
+            if tok in ('%f', '%u'):
+                used_files = True
+                if first:
+                    argv.append(first)
+                continue
+            if tok in ('%F', '%U'):
+                used_files = True
+                argv.extend(files)
+                continue
+            if tok == '%i':
+                if self.icon:
+                    argv.extend(['--icon', self.icon])
+                continue
+            expanded = re.sub(r'%(.)', inline, tok)
+            if expanded or not re.fullmatch(r'(%.)+', tok):
+                argv.append(expanded)
+        if not used_files:
+            argv.extend(files)
+        return argv
 
     def get_command_for_file(self, file_path: str) -> List[str]:
         """Get the command to run this application with the given file"""
-        if not self.exec_command:
-            return []
+        return self.get_command([file_path])
 
-        # Parse the Exec field and substitute field codes
-        # %f - single file, %F - multiple files, %u - single URL, %U - multiple URLs
-        # For simplicity, we'll handle %f and %F, and treat URLs as files
+    def __repr__(self):
+        return f"DesktopApplication({self.desktop_id!r}, name={self.name!r})"
 
-        command = self.exec_command
 
-        # Remove field codes we don't handle
-        command = re.sub(r'%[icdnNvmkD]', '', command)
+# ---------------------------------------------------------------------------
+# mimeapps.list resolution
+# ---------------------------------------------------------------------------
+class MimeAppsList:
+    """Merged view of all ``mimeapps.list`` files, per the XDG spec."""
 
-        # Handle file arguments using shlex.quote for proper escaping
-        import shlex
-        quoted_path = shlex.quote(file_path)
-        if '%f' in command or '%F' in command:
-            command = re.sub(r'%[fF]', quoted_path, command)
-        elif '%u' in command or '%U' in command:
-            command = re.sub(r'%[uU]', quoted_path, command)
-        else:
-            # If no field codes, append the file path
-            command = f"{command} {quoted_path}"
+    def __init__(self):
+        self._signature: Optional[Tuple] = None
+        self._files: List[Dict[str, Dict[str, str]]] = []
 
-        # Split command into arguments
-        try:
-            return shlex.split(command)
-        except ValueError:
-            # Fallback to simple split if shlex fails
-            return command.split()
+    @staticmethod
+    def candidate_files() -> List[str]:
+        """``mimeapps.list`` paths in decreasing order of precedence."""
+        dirs = [xdg_config_home(), *xdg_config_dirs(),
+                os.path.join(xdg_data_home(), 'applications'),
+                *[os.path.join(d, 'applications') for d in xdg_data_dirs()]]
+        desktops = [d.lower() for d in current_desktops()]
+        files: List[str] = []
+        for d in dirs:
+            for desktop in desktops:
+                files.append(os.path.join(d, f'{desktop}-mimeapps.list'))
+            files.append(os.path.join(d, 'mimeapps.list'))
+        return files
+
+    def _refresh(self):
+        candidates = self.candidate_files()
+        signature = []
+        for path in candidates:
+            try:
+                st = os.stat(path)
+                signature.append((path, st.st_mtime_ns, st.st_size))
+            except OSError:
+                signature.append((path, None, None))
+        signature_t = tuple(signature)
+        if signature_t == self._signature:
+            return False
+        self._signature = signature_t
+        self._files = [parse_ini_groups(p) for p, mtime, _s in signature if mtime is not None]
+        return True
+
+    def generation(self) -> Tuple:
+        self._refresh()
+        return self._signature or ()
+
+    def defaults_for(self, mime_type: str) -> List[str]:
+        """Desktop IDs listed as default for ``mime_type``, in priority order."""
+        self._refresh()
+        result: List[str] = []
+        for groups in self._files:
+            for desktop_id in _split_list(groups.get('Default Applications', {}).get(mime_type, '')):
+                if desktop_id not in result:
+                    result.append(desktop_id)
+        return result
+
+    def added_for(self, mime_type: str) -> List[str]:
+        """Desktop IDs from [Added Associations] minus removed ones."""
+        self._refresh()
+        result: List[str] = []
+        removed: set = set()
+        for groups in self._files:
+            removed.update(_split_list(groups.get('Removed Associations', {}).get(mime_type, '')))
+            for desktop_id in _split_list(groups.get('Added Associations', {}).get(mime_type, '')):
+                if desktop_id not in result and desktop_id not in removed:
+                    result.append(desktop_id)
+        return result
 
 
 class ApplicationManager:
     """Manages desktop applications and MIME types.
 
-    Enhanced implementation with intelligent MIME type expansion and ranking:
-
-    Key Features:
-    - Intelligent MIME type fallback system via _get_mime_types_for_file()
-    - Prioritizes XDG system defaults in application ranking
-    - Handles text-like application/* files (e.g., application/x-php) with text/plain fallbacks
-    - Enhanced support for OpenDocument and Microsoft Office formats
-    - Smart application ranking based on MIME type priority and system defaults
-
     The system works by:
     1. Determining a primary MIME type for a file
     2. Generating logical fallback MIME types (e.g., text/plain for text-like files)
     3. Querying applications for all MIME types in priority order
-    4. Ranking applications with XDG defaults getting highest priority
+    4. Ranking applications with the user's defaults getting highest priority
     5. Using heuristics for better application discovery (editor detection, etc.)
     """
 
@@ -213,154 +400,135 @@ class ApplicationManager:
             return True
         return mime.lower() in cls._GENERIC_MIME_TYPES
 
+    SANDBOX_APP_DIRS = (
+        '/var/lib/flatpak/exports/share/applications',
+        '~/.local/share/flatpak/exports/share/applications',
+        '/var/lib/snapd/desktop/applications',
+        '/snap/*/current/usr/share/applications',
+    )
+
     def __init__(self, extra_desktop_dirs: Optional[Iterable[str]] = None):
-            self._applications_cache: Optional[List[DesktopApplication]] = None
-            self._mime_cache: Dict[str, List[DesktopApplication]] = {}
-            self._rank_cache: Dict[Tuple, List[DesktopApplication]] = {}
-            self._extra_desktop_dirs = list(extra_desktop_dirs) if extra_desktop_dirs else []
-            self._path_mime_cache: Dict[str, Tuple[int, int, str]] = {}
-            mimetypes.init()
+        self._applications_cache: Optional[List[DesktopApplication]] = None
+        self._applications_by_id: Dict[str, DesktopApplication] = {}
+        self._applications_signature: Optional[Tuple] = None
+        self._mime_cache: Dict[str, List[DesktopApplication]] = {}
+        self._rank_cache: Dict[Tuple, List[DesktopApplication]] = {}
+        self._rank_generation: Optional[Tuple] = None
+        self._extra_desktop_dirs = list(extra_desktop_dirs) if extra_desktop_dirs else []
+        self._path_mime_cache: Dict[str, Tuple[int, int, str]] = {}
+        self._editor_tokens_cache: Optional[set] = None
+        self._mimeapps = MimeAppsList()
+        self._mime_db = QMimeDatabase() if QMimeDatabase is not None else None
+        mimetypes.init()
+
+    # ------------------------------------------------------------------
+    # MIME detection
+    # ------------------------------------------------------------------
+    def _detect_mime(self, file_path: str, content: bool) -> Optional[str]:
+        if self._mime_db is None:
+            return None
+        try:
+            if content:
+                mime = self._mime_db.mimeTypeForFile(file_path)
+            else:
+                mime = self._mime_db.mimeTypeForFile(file_path, QMimeDatabase.MatchMode.MatchExtension)
+            if mime.isValid():
+                return mime.name()
+        except Exception:
+            pass
+        return None
 
     def get_mime_type(self, file_path: str, skip_system_query: bool = False) -> str:
-        """Get MIME type for a file"""
+        """Get the MIME type for a file.
+
+        ``skip_system_query=True`` matches by file name only (no content
+        sniffing), which is what icon lookups in large folders need.
+        Results are cached per path and invalidated when mtime/size change.
+        """
         cache_signature: Optional[Tuple[int, int]] = None
         if file_path:
             try:
                 stat_info = os.stat(file_path)
                 cache_signature = (stat_info.st_mtime_ns, stat_info.st_size)
                 cached = self._path_mime_cache.get(file_path)
-                if cached and cached[0] == cache_signature[0] and cached[1] == cache_signature[1]:
+                if cached and cached[0] == cache_signature[0] and cached[1] == cache_signature[1] \
+                        and not skip_system_query:
                     return cached[2]
             except (OSError, ValueError):
                 cache_signature = None
 
-        normalized_xdg_mime = None
-        if not skip_system_query:
-            try:
-                # Try using xdg-mime first (more accurate)
-                result = subprocess.run(
-                    ['xdg-mime', 'query', 'filetype', file_path],
-                    capture_output=True, text=True, check=True
-                )
-                normalized_xdg_mime = self.normalize_mime_type(result.stdout.strip())
-                if normalized_xdg_mime and not self.is_generic_mime(normalized_xdg_mime):
-                    resolved = normalized_xdg_mime
-                    if cache_signature is not None:
-                        self._path_mime_cache[file_path] = (cache_signature[0], cache_signature[1], resolved)
-                    return resolved
-            except (subprocess.CalledProcessError, FileNotFoundError):
-                pass
-
-        # Fallback to Python's mimetypes module
-        mime_type, _ = mimetypes.guess_type(file_path)
-        normalized_guess = self.normalize_mime_type(mime_type)
-        if normalized_guess and not self.is_generic_mime(normalized_guess):
-            resolved = normalized_guess
-            if cache_signature is not None:
-                self._path_mime_cache[file_path] = (cache_signature[0], cache_signature[1], resolved)
-            return resolved
-
-        # Extension-specific overrides for script-like files without shebangs
-        ext = Path(file_path).suffix.lower()
-        override_mime = self._EXTENSION_MIME_OVERRIDES.get(ext)
-        if override_mime:
-            resolved = override_mime
-            if cache_signature is not None:
-                self._path_mime_cache[file_path] = (cache_signature[0], cache_signature[1], resolved)
-            return resolved
-
-        # Return the best available generic MIME type fallback
-        if normalized_xdg_mime:
-            resolved = normalized_xdg_mime
-            if cache_signature is not None:
-                self._path_mime_cache[file_path] = (cache_signature[0], cache_signature[1], resolved)
-            return resolved
-        if normalized_guess:
-            resolved = normalized_guess
-            if cache_signature is not None:
-                self._path_mime_cache[file_path] = (cache_signature[0], cache_signature[1], resolved)
-            return resolved
-
-        # Default fallback
-        resolved = 'application/octet-stream'
-        if cache_signature is not None:
+        resolved = self._resolve_mime(file_path, content=not skip_system_query)
+        if cache_signature is not None and not skip_system_query:
             self._path_mime_cache[file_path] = (cache_signature[0], cache_signature[1], resolved)
         return resolved
 
+    def _resolve_mime(self, file_path: str, content: bool) -> str:
+        detected = self.normalize_mime_type(self._detect_mime(file_path, content))
+        if detected and not self.is_generic_mime(detected):
+            return detected
+
+        guess, _ = mimetypes.guess_type(file_path)
+        normalized_guess = self.normalize_mime_type(guess)
+        if normalized_guess and not self.is_generic_mime(normalized_guess):
+            return normalized_guess
+
+        override = self._EXTENSION_MIME_OVERRIDES.get(Path(file_path).suffix.lower())
+        if override:
+            return override
+        return detected or normalized_guess or 'application/octet-stream'
+
+    def mime_comment(self, mime_type: str) -> str:
+        """Human-readable description of a MIME type (e.g. 'PNG image')."""
+        if self._mime_db is not None:
+            try:
+                mime = self._mime_db.mimeTypeForName(mime_type)
+                if mime.isValid() and mime.comment():
+                    return mime.comment()
+            except Exception:
+                pass
+        return mime_type
+
     def _appears_to_be_text(self, file_path: str, max_bytes: int = 8192) -> bool:
-        """Check if a file appears to contain plain text.
-
-        Reads the first max_bytes of the file and checks if it contains
-        printable text characters. This is useful for detecting plain-text
-        files that might have unusual MIME types.
-
-        Args:
-            file_path: Path to the file to check
-            max_bytes: Maximum number of bytes to read (default: 8192)
-
-        Returns:
-            True if the file appears to contain plain text, False otherwise
-        """
+        """Heuristically decide whether a file contains plain text."""
         try:
             with open(file_path, 'rb') as f:
                 sample = f.read(max_bytes)
-
-            # Empty files are considered text
-            if not sample:
-                return True
-
-            # Check for null bytes (common in binary files)
-            if b'\0' in sample:
-                return False
-
-            # Decode and check if it's valid UTF-8 (or similar encoding)
-            try:
-                # Try UTF-8 first
-                sample.decode('utf-8')
-                return True
-            except UnicodeDecodeError:
-                # Try latin-1 as fallback (it accepts all byte values)
-                try:
-                    text = sample.decode('latin-1')
-                    # Check if the content is mostly printable
-                    printable_chars = sum(1 for c in text if c.isprintable() or c.isspace())
-                    ratio = printable_chars / len(text) if text else 0
-                    # If more than 85% of characters are printable, consider it text
-                    return ratio > 0.85
-                except:
-                    return False
-
-        except (OSError, IOError):
+        except OSError:
             return False
+        if not sample:
+            return True
+        if b'\0' in sample:
+            return False
+        try:
+            sample.decode('utf-8')
+            return True
+        except UnicodeDecodeError:
+            pass
+        text = sample.decode('latin-1')
+        printable = sum(1 for c in text if c.isprintable() or c.isspace())
+        return (printable / len(text)) > 0.85
 
     def _get_mime_types_for_file(self, file_path: str) -> List[str]:
         """Get an ordered list of MIME types for a file.
 
         Returns a list starting with the primary MIME type, followed by logical
-        fallbacks that applications might also support. This enables more
-        intelligent application discovery and ranking.
-
-        Args:
-            file_path: Path to the file to analyze
-
-        Returns:
-            List of MIME types in priority order (most specific first)
+        fallbacks that applications might also support.
         """
         primary_mime = self.get_mime_type(file_path)
         mime_types = [primary_mime]
 
-        # Parse the MIME type components
-        if '/' in primary_mime:
-            primary_type, sub_type = primary_mime.split('/', 1)
-        else:
+        if '/' not in primary_mime:
             return mime_types
+        primary_type = primary_mime.split('/', 1)[0]
 
-        # Handle text/* files - most should also work with text/plain applications
-        if primary_type == 'text':
-            if primary_mime != 'text/plain':
-                mime_types.append('text/plain')
+        def add(*items: str):
+            for item in items:
+                if item not in mime_types:
+                    mime_types.append(item)
 
-        # Handle known text-like application/* MIME types
+        if primary_type == 'text' and primary_mime != 'text/plain':
+            add('text/plain')
+
         text_like_apps = {
             'application/json': ['text/json', 'text/plain'],
             'application/javascript': ['text/javascript', 'text/plain'],
@@ -384,102 +552,59 @@ class ApplicationManager:
             'application/graphql': ['text/x-graphql', 'text/plain'],
             'application/x-httpd-php': ['text/x-php', 'application/x-php', 'text/plain'],
         }
+        add(*text_like_apps.get(primary_mime, []))
 
-        if primary_mime in text_like_apps:
-            for fallback in text_like_apps[primary_mime]:
-                if fallback not in mime_types:
-                    mime_types.append(fallback)
-
-        # Handle OpenDocument formats - add related ODF variants
         if primary_mime.startswith('application/vnd.oasis.opendocument'):
-            base_parts = primary_mime.split('.')
-            if len(base_parts) >= 4:
-                # For odt files, also try related text document formats
-                if 'text' in base_parts[-1]:
-                    odf_variants = [
-                        'application/vnd.oasis.opendocument.text',
-                        'application/vnd.oasis.opendocument.text-template',
-                        'application/vnd.oasis.opendocument.text-master',
-                        'application/x-extension-odt',
-                        'application/x-extension-ott'
-                    ]
-                    for variant in odf_variants:
-                        if variant != primary_mime and variant not in mime_types:
-                            mime_types.append(variant)
+            parts = primary_mime.split('.')
+            if len(parts) >= 4 and 'text' in parts[-1]:
+                add(*[v for v in (
+                    'application/vnd.oasis.opendocument.text',
+                    'application/vnd.oasis.opendocument.text-template',
+                    'application/vnd.oasis.opendocument.text-master',
+                    'application/x-extension-odt',
+                    'application/x-extension-ott',
+                ) if v != primary_mime])
 
-        # Handle Microsoft Office formats
         office_mappings = {
             'application/vnd.openxmlformats-officedocument.wordprocessingml.document': [
-                'application/msword', 'application/x-doc'
-            ],
+                'application/msword', 'application/x-doc'],
             'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': [
-                'application/vnd.ms-excel', 'application/x-excel'
-            ],
+                'application/vnd.ms-excel', 'application/x-excel'],
             'application/vnd.openxmlformats-officedocument.presentationml.presentation': [
-                'application/vnd.ms-powerpoint', 'application/x-powerpoint'
-            ],
+                'application/vnd.ms-powerpoint', 'application/x-powerpoint'],
             'application/msword': [
-                'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
-            ],
+                'application/vnd.openxmlformats-officedocument.wordprocessingml.document'],
             'application/vnd.ms-excel': [
-                'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-            ],
+                'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'],
             'application/vnd.ms-powerpoint': [
-                'application/vnd.openxmlformats-officedocument.presentationml.presentation'
-            ],
+                'application/vnd.openxmlformats-officedocument.presentationml.presentation'],
         }
+        add(*office_mappings.get(primary_mime, []))
 
-        if primary_mime in office_mappings:
-            for variant in office_mappings[primary_mime]:
-                if variant not in mime_types:
-                    mime_types.append(variant)
-
-        # Handle PDF and document formats
         if primary_mime == 'application/pdf':
-            pdf_variants = [
-                'application/x-pdf',
-                'application/x-bzpdf',
-                'application/x-gzpdf'
-            ]
-            for variant in pdf_variants:
-                if variant not in mime_types:
-                    mime_types.append(variant)
+            add('application/x-pdf', 'application/x-bzpdf', 'application/x-gzpdf')
 
-        # Handle image formats - add common related formats
         if primary_type == 'image':
-            common_image_formats = {
+            add(*{
                 'image/jpeg': ['image/jpg'],
-                'image/png': [],
-                'image/gif': [],
-                'image/webp': ['image/png'],  # Fallback for compatibility
+                'image/webp': ['image/png'],
                 'image/bmp': ['image/x-bmp'],
                 'image/tiff': ['image/tif'],
                 'image/svg+xml': ['image/svg'],
-            }
-            if primary_mime in common_image_formats:
-                for variant in common_image_formats[primary_mime]:
-                    if variant not in mime_types:
-                        mime_types.append(variant)
+            }.get(primary_mime, []))
 
-        # Handle video formats - add common related formats
         if primary_type == 'video':
-            common_video_formats = {
+            add(*{
                 'video/mp4': ['video/mpeg4'],
                 'video/avi': ['video/x-avi', 'video/msvideo'],
                 'video/quicktime': ['video/mov'],
                 'video/x-msvideo': ['video/avi'],
-                'video/webm': [],
                 'video/mkv': ['video/x-matroska'],
                 'video/x-matroska': ['video/mkv'],
-            }
-            if primary_mime in common_video_formats:
-                for variant in common_video_formats[primary_mime]:
-                    if variant not in mime_types:
-                        mime_types.append(variant)
+            }.get(primary_mime, []))
 
-        # Handle audio formats - add common related formats
         if primary_type == 'audio':
-            common_audio_formats = {
+            add(*{
                 'audio/mpeg': ['audio/mp3', 'audio/x-mp3'],
                 'audio/mp3': ['audio/mpeg'],
                 'audio/ogg': ['audio/x-ogg'],
@@ -488,228 +613,259 @@ class ApplicationManager:
                 'audio/flac': ['audio/x-flac'],
                 'audio/aac': ['audio/x-aac'],
                 'audio/x-ms-wma': ['audio/wma'],
-            }
-            if primary_mime in common_audio_formats:
-                for variant in common_audio_formats[primary_mime]:
-                    if variant not in mime_types:
-                        mime_types.append(variant)
+            }.get(primary_mime, []))
 
-        # General plain-text fallback for files that appear to be text
-        # This helps with files like JSON, YAML, config files, etc. that might
-        # not have specific applications but can be opened with text editors
-        if 'text/plain' not in mime_types:
-            # Only check if the file doesn't already have a text/* MIME type
-            # and isn't an obviously binary format
-            if primary_type not in ('text', 'image', 'audio', 'video'):
-                # Check if the file content appears to be plain text
-                if os.path.isfile(file_path) and self._appears_to_be_text(file_path):
-                    mime_types.append('text/plain')
+        # Plain-text fallback for text-looking files with non-text MIME types.
+        if 'text/plain' not in mime_types and primary_type not in ('text', 'image', 'audio', 'video'):
+            if os.path.isfile(file_path) and self._appears_to_be_text(file_path):
+                mime_types.append('text/plain')
 
         return mime_types
+
+    # ------------------------------------------------------------------
+    # Desktop entries
+    # ------------------------------------------------------------------
+    def _application_dirs(self) -> List[str]:
+        """Application directories in decreasing precedence."""
+        dirs = [os.path.join(xdg_data_home(), 'applications')]
+        dirs += [os.path.join(d, 'applications') for d in xdg_data_dirs()]
+        # Flatpak/Snap export dirs are normally in XDG_DATA_DIRS already, but
+        # sessions started without the distro's profile scripts miss them.
+        for pattern in self.SANDBOX_APP_DIRS:
+            dirs += sorted(glob.glob(os.path.expanduser(pattern)))
+        dirs += self._extra_desktop_dirs
+        seen = set()
+        ordered = []
+        for d in dirs:
+            norm = os.path.normpath(d)
+            if norm not in seen:
+                seen.add(norm)
+                ordered.append(norm)
+        return ordered
+
+    def _dirs_signature(self, dirs: List[str]) -> Tuple:
+        sig = []
+        for d in dirs:
+            try:
+                sig.append((d, os.stat(d).st_mtime_ns))
+            except OSError:
+                sig.append((d, None))
+        return tuple(sig)
+
+    def _get_all_applications(self) -> List[DesktopApplication]:
+        """All desktop applications, one per desktop-file ID (cached).
+
+        Entries in higher-precedence directories (the user's) override
+        system entries with the same ID, as the spec requires. The cache
+        is rebuilt when an application directory changes (install/remove).
+        """
+        dirs = self._application_dirs()
+        signature = self._dirs_signature(dirs)
+        if self._applications_cache is not None and signature == self._applications_signature:
+            return self._applications_cache
+
+        by_id: Dict[str, DesktopApplication] = {}
+        applications: List[DesktopApplication] = []
+        for base in dirs:
+            if not os.path.isdir(base):
+                continue
+            for root, _subdirs, files in os.walk(base):
+                for filename in files:
+                    if not filename.endswith('.desktop'):
+                        continue
+                    full = os.path.join(root, filename)
+                    rel = os.path.relpath(full, base)
+                    desktop_id = rel.replace(os.sep, '-')
+                    if desktop_id in by_id:
+                        continue
+                    try:
+                        app = DesktopApplication(full, desktop_id)
+                    except Exception:
+                        continue
+                    by_id[desktop_id] = app
+                    applications.append(app)
+
+        self._applications_cache = applications
+        self._applications_by_id = by_id
+        self._applications_signature = signature
+        self._mime_cache.clear()
+        self._rank_cache.clear()
+        self._editor_tokens_cache = None
+        return applications
+
+    def get_application_by_desktop_file(self, desktop_file: str) -> Optional[DesktopApplication]:
+        """Look up a visible application by desktop-file ID (e.g. 'org.kde.kate.desktop')."""
+        self._get_all_applications()
+        app = self._applications_by_id.get(desktop_file)
+        if app is not None and app.should_be_visible():
+            return app
+        return None
+
+    def get_all_visible_applications(self) -> List[DesktopApplication]:
+        """Every application the user could pick, sorted by name."""
+        apps = [a for a in self._get_all_applications() if a.should_be_visible()]
+        return sorted(apps, key=lambda a: a.name.lower())
+
+    # ------------------------------------------------------------------
+    # Defaults
+    # ------------------------------------------------------------------
+    def _mime_and_aliases(self, mime_type: str) -> List[str]:
+        names = [mime_type]
+        if self._mime_db is not None:
+            try:
+                mime = self._mime_db.mimeTypeForName(mime_type)
+                if mime.isValid():
+                    for name in [mime.name(), *mime.aliases()]:
+                        if name not in names:
+                            names.append(name)
+            except Exception:
+                pass
+        return names
+
+    def _get_system_default_for_mime_type(self, mime_type: str) -> Optional[DesktopApplication]:
+        """The user's configured default application for a MIME type, if any."""
+        for name in self._mime_and_aliases(mime_type):
+            for desktop_id in self._mimeapps.defaults_for(name):
+                app = self.get_application_by_desktop_file(desktop_id)
+                if app is not None:
+                    return app
+        return None
 
     def get_default_application(self, file_path: str) -> Optional[DesktopApplication]:
         """Get the default application for a file.
 
-        Uses the new MIME type expansion system to find defaults. Tries each
-        MIME type from _get_mime_types_for_file() in order until a system
-        default is found via xdg-mime.
+        Tries each MIME type from _get_mime_types_for_file() in order until a
+        configured default is found, then falls back to the best ranked app.
         """
-        mime_types = self._get_mime_types_for_file(file_path)
-
-        # Try each MIME type in priority order to find a system default
-        for mime_type in mime_types:
+        for mime_type in self._get_mime_types_for_file(file_path):
             app = self._get_system_default_for_mime_type(mime_type)
             if app:
                 return app
-
-        # Final fallback: use highest-ranked application from our heuristic system
-        ranked_apps = self.get_ranked_applications_for_file(file_path)
-        if ranked_apps:
-            return ranked_apps[0]
-
-        return None
-
-    def _get_system_default_for_mime_type(self, mime_type: str) -> Optional[DesktopApplication]:
-        """Get the system's explicit default application for a MIME type"""
-        try:
-            # Query xdg-mime for default application
-            result = subprocess.run(
-                ['xdg-mime', 'query', 'default', mime_type],
-                capture_output=True, text=True, check=True
-            )
-            desktop_file = result.stdout.strip()
-
-            if desktop_file:
-                # Find the full path to the desktop file
-                desktop_paths = [
-                    '/usr/share/applications',
-                    '/usr/local/share/applications',
-                    os.path.expanduser('~/.local/share/applications'),
-                    '/var/lib/flatpak/exports/share/applications',  # Flatpak system-wide
-                    os.path.expanduser('~/.local/share/flatpak/exports/share/applications'),  # Flatpak user
-                ]
-
-                for desktop_dir in desktop_paths:
-                    desktop_path = os.path.join(desktop_dir, desktop_file)
-                    if os.path.exists(desktop_path):
-                        app = DesktopApplication(desktop_path)
-                        if app.should_be_visible():
-                            return app
-
-        except (subprocess.CalledProcessError, FileNotFoundError):
-            pass
-
-        return None
+        ranked = self.get_ranked_applications_for_file(file_path)
+        return ranked[0] if ranked else None
 
     def get_applications_for_mime_type(self, mime_type: str) -> List[DesktopApplication]:
-        """Get all applications that explicitly declare support for a MIME type.
-
-        (Exact matches only, no heuristics.)
-        """
+        """All visible applications that declare support for a MIME type."""
+        apps_all = self._get_all_applications()
         if mime_type in self._mime_cache:
             return self._mime_cache[mime_type]
-
-        apps: List[DesktopApplication] = []
-        for app in self._get_all_applications():
-            if app.should_be_visible() and app.can_handle_mime_type(mime_type):
+        apps = [a for a in apps_all if a.should_be_visible() and a.can_handle_mime_type(mime_type)]
+        for desktop_id in self._mimeapps.added_for(mime_type):
+            app = self.get_application_by_desktop_file(desktop_id)
+            if app is not None and app not in apps:
                 apps.append(app)
         apps.sort(key=lambda a: a.name.lower())
         self._mime_cache[mime_type] = apps
         return apps
 
     def get_applications_for_file(self, file_path: str) -> List[DesktopApplication]:
-        """Get applications that can handle a file.
-
-        Now enhanced to use the MIME type expansion system, returning all
-        applications that support any of the file's MIME types.
-        """
-        mime_types = self._get_mime_types_for_file(file_path)
+        """Applications that support any of the file's MIME types, by name."""
         all_apps = set()
-
-        for mime_type in mime_types:
-            apps = self.get_applications_for_mime_type(mime_type)
-            all_apps.update(apps)
-
-        # Return sorted by name for consistency
+        for mime_type in self._get_mime_types_for_file(file_path):
+            all_apps.update(self.get_applications_for_mime_type(mime_type))
         return sorted(all_apps, key=lambda a: a.name.lower())
 
-    # --- Enhanced ranking / heuristic discovery ---------------------------------
     def get_ranked_applications_for_file(self, file_path: str) -> List[DesktopApplication]:
-        """Return a ranked list of suitable applications using the new MIME type system.
+        """Return suitable applications, best first.
 
-        Strategy:
-        1. Get the ordered list of MIME types for the file using _get_mime_types_for_file()
-        2. Query applications for each MIME type in the list
-        3. Score applications based on:
-           - +100: XDG system default for any of the MIME types
-           - +50: Exact match for primary MIME type
-           - +30: Match for secondary MIME type (first fallback)
-           - +15: Match for tertiary MIME type (subsequent fallbacks)
-           - +10: Office category for office documents
-           - +5: Editor heuristic for text files
-        4. Sort by score (descending) then by name, deduplicating while preserving highest score
+        Scoring:
+        - +100: the user's default for any of the MIME types
+        - +50: declares the primary MIME type
+        - +30: declares the first fallback MIME type
+        - +15: declares a later fallback MIME type
+        - +10: Office category for office documents
+        - +5: editor heuristic for text files
+        Ties are broken by name; duplicates (same name and Exec) are merged.
         """
         mime_types = self._get_mime_types_for_file(file_path)
         if not mime_types:
             return []
 
+        generation = self._mimeapps.generation()
+        if generation != self._rank_generation:
+            self._rank_cache.clear()
+            self._rank_generation = generation
+
         primary_mime = mime_types[0]
         file_ext = os.path.splitext(file_path)[1].lower()
         cache_key = (primary_mime, file_ext, tuple(mime_types))
-
+        all_apps = self._get_all_applications()
         if cache_key in self._rank_cache:
             return self._rank_cache[cache_key]
 
-        # Build candidate set with scoring
         candidates: Dict[Tuple[str, str], Tuple[DesktopApplication, int]] = {}
-        all_apps = self._get_all_applications()
 
         def add_with_score(app: DesktopApplication, score: int):
-            # Normalize by name and exec command to avoid duplicates from different .desktop files
             key = (app.name, app.exec_command)
             prev = candidates.get(key)
-            if prev is None or score > prev[1]:  # keep best score
+            if prev is None or score > prev[1]:
                 candidates[key] = (app, score)
 
-        # Check for XDG system defaults for any MIME type
-        default_apps = {}
-        for i, mime_type in enumerate(mime_types):
+        default_paths = set()
+        for mime_type in mime_types:
             default_app = self._get_system_default_for_mime_type(mime_type)
-            if default_app and default_app.path not in default_apps:
-                default_apps[default_app.path] = (default_app, i)
+            if default_app is not None:
+                default_paths.add(default_app.path)
 
-        # Score applications based on MIME type matches
+        added: Dict[str, int] = {}
+        for i, mime_type in enumerate(mime_types):
+            for desktop_id in self._mimeapps.added_for(mime_type):
+                added.setdefault(desktop_id, i)
+
+        primary_type = primary_mime.split('/')[0] if '/' in primary_mime else ''
+        is_office = primary_mime.startswith(('application/vnd.oasis.opendocument',
+                                             'application/vnd.openxmlformats-officedocument',
+                                             'application/msword', 'application/vnd.ms-'))
+        is_textual = primary_type == 'text' or primary_mime in (
+            'application/json', 'application/javascript', 'application/xml',
+            'application/x-php', 'application/x-python')
+        editor_tokens = self._get_editor_exec_tokens() if is_textual else set()
+
+        def mime_score(index: int) -> int:
+            return 50 if index == 0 else 30 if index == 1 else 15
+
         for app in all_apps:
             if not app.should_be_visible():
                 continue
-
-            max_score = 0
+            score = 0
+            if app.path in default_paths:
+                score = 100
             mt_set = set(app.mime_types)
-
-            # Check if this app is a system default
-            if app.path in default_apps:
-                max_score = max(max_score, 100)
-
-            # Score based on MIME type priority
             for i, mime_type in enumerate(mime_types):
                 if mime_type in mt_set:
-                    if i == 0:  # Primary MIME type
-                        max_score = max(max_score, 50)
-                    elif i == 1:  # First fallback
-                        max_score = max(max_score, 30)
-                    else:  # Subsequent fallbacks
-                        max_score = max(max_score, 15)
+                    score = max(score, mime_score(i))
+            if getattr(app, 'desktop_id', '') in added:
+                score = max(score, mime_score(added[app.desktop_id]))
+            # Editors and IDEs that don't declare text/plain (VS Code,
+            # JetBrains IDEs, ...) are still sensible choices for text files.
+            if (score == 0 and is_textual and not app.no_display
+                    and {'TextEditor', 'IDE'} & set(app.categories)):
+                score = 5
+            if score and is_office and ('Office' in app.categories or 'WordProcessor' in app.categories):
+                score += 10
+            if score and editor_tokens:
+                exec_base = os.path.basename(app.exec_command.split()[0]).lower() if app.exec_command else ''
+                if any(tok in exec_base for tok in editor_tokens):
+                    score += 5
+            if score > 0:
+                add_with_score(app, score)
 
-            # Additional heuristic bonuses
-            primary_type = primary_mime.split('/')[0] if '/' in primary_mime else ''
-
-            # Office category bonus for office documents
-            if primary_mime.startswith(('application/vnd.oasis.opendocument',
-                                      'application/vnd.openxmlformats-officedocument',
-                                      'application/msword', 'application/vnd.ms-')):
-                if ('Office' in app.categories) or ('WordProcessor' in app.categories):
-                    max_score = max(max_score, max_score + 10)
-
-            # Editor heuristic bonus for text files
-            if primary_type == 'text' or primary_mime in [
-                'application/json', 'application/javascript', 'application/xml',
-                'application/x-php', 'application/x-python'
-            ]:
-                editor_tokens = self._get_editor_exec_tokens()
-                exec_base = os.path.basename(app.exec_command.split()[0]) if app.exec_command else ''
-                lowered = exec_base.lower()
-                if any(tok in lowered for tok in editor_tokens):
-                    max_score = max(max_score, max_score + 5)
-
-            if max_score > 0:
-                add_with_score(app, max_score)
-
-        # Build ranked list
         ranked = sorted(
-            (a for a, s in candidates.values()),
+            (a for a, _s in candidates.values()),
             key=lambda a: (-candidates[(a.name, a.exec_command)][1], a.name.lower())
         )
-
         self._rank_cache[cache_key] = ranked
         return ranked
 
     # --- Helper discovery routines -------------------------------------------------
     def _get_editor_exec_tokens(self) -> set:
-        """Dynamically discover probable editor executable name tokens.
+        """Executable basenames of applications that look like text editors.
 
-        Rationale: Previously this was a static set. We now scan available desktop
-        applications and collect executable basenames for those that plausibly act
-        as text editors so heuristic scoring adapts to the user's system.
-
-        Heuristic rules (union of):
-        - Declares support for at least one text/* MIME type
-        - OR has Categories including one of {'Development', 'Utility', 'TextEditor'}
-        Additionally we seed with a small fallback list if discovery yields nothing.
-
-        Returned tokens are lower‑cased executable basenames with common suffixes
-        trimmed ("-bin").
+        Collected from installed applications that declare a text/* MIME type
+        or belong to the Development/Utility/TextEditor categories, so the
+        heuristic adapts to the user's system.
         """
-        if hasattr(self, '_editor_tokens_cache') and self._editor_tokens_cache is not None:
+        if self._editor_tokens_cache is not None:
             return self._editor_tokens_cache
 
         candidates = set()
@@ -717,23 +873,16 @@ class ApplicationManager:
         for app in self._get_all_applications():
             if not app.should_be_visible():
                 continue
-            # Exec basename
             exec_cmd = app.exec_command.split()[0] if app.exec_command else ''
             exec_base = os.path.basename(exec_cmd).lower()
             if not exec_base:
                 continue
             cats = {c.lower() for c in app.categories}
-            has_text_mime = any(mt.startswith('text/') for mt in app.mime_types)
-            category_match = bool(probable_categories & cats)
-            if has_text_mime or category_match:
-                # Normalize: strip typical suffix like "-bin" (e.g., code-insiders)
-                cleaned = re.sub(r'(?:-bin)$', '', exec_base)
-                candidates.add(cleaned)
+            if any(mt.startswith('text/') for mt in app.mime_types) or (probable_categories & cats):
+                candidates.add(re.sub(r'(?:-bin)$', '', exec_base))
 
-        # Fallback seeds if discovery failed (minimal common editors)
         if not candidates:
             candidates.update({'code', 'vim', 'nvim', 'nano', 'gedit', 'kate', 'emacs'})
-
         self._editor_tokens_cache = candidates
         return candidates
 
@@ -741,132 +890,109 @@ class ApplicationManager:
         """Heuristic check whether an application behaves like a text editor."""
         if not isinstance(app, DesktopApplication) or not app.exec_command:
             return False
-
         exec_cmd = app.exec_command.split()[0]
         exec_base = os.path.basename(exec_cmd).lower() if exec_cmd else ""
-        if exec_base:
-            tokens = self._get_editor_exec_tokens()
-            if any(tok in exec_base for tok in tokens):
-                return True
-
+        if exec_base and any(tok in exec_base for tok in self._get_editor_exec_tokens()):
+            return True
         if any(mt.startswith('text/') for mt in app.mime_types):
             return True
+        return any(cat.lower() in {'texteditor', 'development'} for cat in app.categories)
 
-        editor_categories = {'texteditor', 'development'}
-        if any(cat.lower() in editor_categories for cat in app.categories):
-            return True
-
-        return False
-
-    def _get_all_applications(self) -> List[DesktopApplication]:
-        """Get all desktop applications (cached)."""
-        if self._applications_cache is not None:
-            return self._applications_cache
-
-        applications: List[DesktopApplication] = []
-
-        # Base XDG data dirs (spec: defaults to /usr/local/share:/usr/share)
-        xdg_data_dirs = os.environ.get('XDG_DATA_DIRS', '/usr/local/share:/usr/share').split(':')
-        xdg_app_dirs = [os.path.join(d, 'applications') for d in xdg_data_dirs if d]
-
-        # User local share
-        user_local_app = os.path.expanduser('~/.local/share/applications')
-
-        # Flatpak exported application directories (system + user)
-        flatpak_app_dirs = [
-            '/var/lib/flatpak/exports/share/applications',
-            os.path.expanduser('~/.local/share/flatpak/exports/share/applications')
-        ]
-
-        # Snap applications directory
-        snap_app_dir = '/var/lib/snapd/desktop/applications'
-
-        # Discover snap package specific application dirs
-        snap_specific_dirs = []
-        for path in glob.glob('/snap/*/current/usr/share/applications'):
-            snap_specific_dirs.append(path)
-
-        desktop_dirs = (
-            xdg_app_dirs
-            + [user_local_app]
-            + flatpak_app_dirs
-            + [snap_app_dir]
-            + snap_specific_dirs
-            + self._extra_desktop_dirs
-        )
-
-        seen_paths = set()
-        for desktop_dir in desktop_dirs:
-            if not os.path.isdir(desktop_dir):
-                continue
-            try:
-                for filename in os.listdir(desktop_dir):
-                    if not filename.endswith('.desktop'):
-                        continue
-                    desktop_path = os.path.join(desktop_dir, filename)
-                    if desktop_path in seen_paths:
-                        continue
-                    try:
-                        app = DesktopApplication(desktop_path)
-                        # Don't filter here; filtering & scoring happens later
-                        applications.append(app)
-                        seen_paths.add(desktop_path)
-                    except Exception:
-                        continue
-            except OSError:
-                continue
-        self._applications_cache = applications
-        return applications
-
+    # ------------------------------------------------------------------
+    # Changing defaults / launching
+    # ------------------------------------------------------------------
     def set_default_application(self, mime_type: str, desktop_file: str) -> bool:
-        """Set the default application for a MIME type"""
+        """Make ``desktop_file`` the user's default for ``mime_type``."""
         try:
-            subprocess.run(
-                ['xdg-mime', 'default', desktop_file, mime_type],
-                check=True, capture_output=True
-            )
+            subprocess.run(['xdg-mime', 'default', desktop_file, mime_type],
+                           check=True, capture_output=True, timeout=10)
+        except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired):
+            if not self._write_default(mime_type, desktop_file):
+                return False
+        self._mime_cache.pop(mime_type, None)
+        self._rank_cache.clear()
+        return True
 
-            # Clear cache
-            if mime_type in self._mime_cache:
-                del self._mime_cache[mime_type]
-
+    @staticmethod
+    def _write_default(mime_type: str, desktop_file: str) -> bool:
+        """Fallback writer for ~/.config/mimeapps.list when xdg-mime is missing."""
+        path = os.path.join(xdg_config_home(), 'mimeapps.list')
+        try:
+            lines = Path(path).read_text(encoding='utf-8').splitlines() if os.path.exists(path) else []
+        except OSError:
+            return False
+        out: List[str] = []
+        section = None
+        written = False
+        for line in lines:
+            stripped = line.strip()
+            if stripped.startswith('[') and stripped.endswith(']'):
+                if section == 'Default Applications' and not written:
+                    out.append(f'{mime_type}={desktop_file};')
+                    written = True
+                section = stripped[1:-1]
+            elif section == 'Default Applications' and stripped.split('=', 1)[0].strip() == mime_type:
+                if not written:
+                    out.append(f'{mime_type}={desktop_file};')
+                    written = True
+                continue
+            out.append(line)
+        if not written:
+            # Either the section is last (append to it) or missing (create it).
+            if section != 'Default Applications':
+                out.append('[Default Applications]')
+            out.append(f'{mime_type}={desktop_file};')
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + '.litterbox-tmp'
+            Path(tmp).write_text('\n'.join(out) + '\n', encoding='utf-8')
+            os.replace(tmp, path)
             return True
-        except (subprocess.CalledProcessError, FileNotFoundError):
+        except OSError:
             return False
 
     def set_default_application_for_file(self, file_path: str, desktop_file: str) -> bool:
-        """Set the default application for a file type"""
-        mime_type = self.get_mime_type(file_path)
-        return self.set_default_application(mime_type, desktop_file)
+        """Set the default application for a file's type"""
+        return self.set_default_application(self.get_mime_type(file_path), desktop_file)
 
     def open_with_application(self, file_path: str, application: DesktopApplication) -> Tuple[bool, str]:
-        """Open a file with a specific application"""
-        try:
-            command = application.get_command_for_file(file_path)
+        """Open ``file_path`` with ``application``."""
+        return self.open_files_with_application([file_path], application)
+
+    def open_files_with_application(self, file_paths: List[str],
+                                    application: DesktopApplication) -> Tuple[bool, str]:
+        """Launch ``application`` for one or more files.
+
+        Applications whose Exec line only takes a single file (%f/%u) are
+        started once per file, as the spec requires.
+        """
+        if not file_paths:
+            return False, "No files to open."
+        exec_line = application.exec_command or ''
+        multi = bool(re.search(r'%[FU]', exec_line)) or not re.search(r'%[fu]', exec_line)
+        batches = [file_paths] if multi else [[p] for p in file_paths]
+        for batch in batches:
+            command = application.get_command(batch)
             if not command:
-                return False, "No command available for application"
+                return False, "The application has no command to run."
+            cwd = application.working_dir or os.path.dirname(os.path.abspath(batch[0]))
+            if not os.path.isdir(cwd):
+                cwd = os.path.expanduser('~')
+            if application.terminal:
+                ok, error = terminal.run_in_terminal(command, cwd=cwd)
+            else:
+                ok, error = terminal.launch_detached(command, cwd=cwd)
+            if not ok:
+                return False, error
+        return True, ""
 
-            # Get the directory containing the file to use as CWD
-            file_dir = os.path.dirname(os.path.abspath(file_path))
 
-            subprocess.Popen(command, cwd=file_dir)
-            return True, ""
-        except Exception as e:
-            return False, str(e)
+_shared_manager: Optional[ApplicationManager] = None
 
-    def get_application_by_desktop_file(self, desktop_file: str) -> Optional[DesktopApplication]:
-        """Get application by desktop file name"""
-        desktop_paths = [
-            '/usr/share/applications',
-            '/usr/local/share/applications',
-            os.path.expanduser('~/.local/share/applications')
-        ]
 
-        for desktop_dir in desktop_paths:
-            desktop_path = os.path.join(desktop_dir, desktop_file)
-            if os.path.exists(desktop_path):
-                app = DesktopApplication(desktop_path)
-                if app.should_be_visible():
-                    return app
-
-        return None
+def get_application_manager() -> ApplicationManager:
+    """Return the process-wide :class:`ApplicationManager` (created lazily)."""
+    global _shared_manager
+    if _shared_manager is None:
+        _shared_manager = ApplicationManager()
+    return _shared_manager

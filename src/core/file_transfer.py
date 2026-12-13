@@ -1,21 +1,31 @@
 """Asynchronous file transfer utilities with progress, conflicts and cancellation."""
 from __future__ import annotations
 
+import errno
 import os
-import shutil
-import threading
-import tempfile
-import time
-import urllib.request
-import urllib.parse
 import re
-from pathlib import Path
+import shutil
+import stat
+import tempfile
+import threading
+import time
+import urllib.parse
+import urllib.request
+import uuid
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, List, Optional
 
 from PyQt6.QtCore import QObject, pyqtSignal
 
 CHUNK_SIZE = 1024 * 512  # 512KB
+# Errors after which continuing with the remaining items is pointless.
+_FATAL_ERRNOS = {errno.ENOSPC, errno.EDQUOT, errno.EROFS}
+_ALLOWED_DOWNLOAD_SCHEMES = {'http', 'https', 'ftp'}
+
+
+class TransferCancelled(Exception):
+    """Raised inside a worker to unwind when the user cancels."""
 
 
 # --- Linux renameat2 / RENAME_NOREPLACE support (best-effort) ---------------
@@ -40,31 +50,46 @@ except Exception:  # pragma: no cover
 _AT_FDCWD = -100
 
 
-def _atomic_rename_noreplace(src: Path, dest: Path) -> bool:
-    """Atomically rename ``src`` to ``dest`` only if ``dest`` does not exist.
+def atomic_rename_noreplace_status(src: Path, dest: Path) -> str:
+    """Rename ``src`` to ``dest`` only if ``dest`` does not exist.
 
-    Uses Linux's renameat2(RENAME_NOREPLACE) to close the TOCTOU window
-    between an exists() check and rename(). Returns True on success, False
-    on any error (caller should fall back to the copy path).
+    Returns one of:
+      - ``'ok'``: renamed
+      - ``'exists'``: ``dest`` exists; nothing was changed
+      - ``'unsupported'``: the atomic primitive is unavailable here (other
+        OS, filesystem without RENAME_NOREPLACE, cross-device)
+      - ``'error'``: another failure (permissions, missing source, ...)
     """
     if _renameat2 is not None:
         try:
-            import ctypes
-            res = _renameat2(
-                _AT_FDCWD, os.fsencode(str(src)),
-                _AT_FDCWD, os.fsencode(str(dest)),
-                _RENAME_NOREPLACE,
-            )
+            res = _renameat2(_AT_FDCWD, os.fsencode(str(src)),
+                             _AT_FDCWD, os.fsencode(str(dest)), _RENAME_NOREPLACE)
             if res == 0:
-                return True
-            # Any error (EEXIST, EXDEV, EINVAL on unsupported FS, ...) -> fallback
-            return False
+                return 'ok'
+            err = ctypes.get_errno()
+            if err == errno.EEXIST:
+                return 'exists'
+            if err in (errno.EINVAL, errno.ENOSYS, errno.EXDEV, errno.ENOTSUP):
+                return 'unsupported'
+            return 'error'
         except Exception:
-            return False
-    # Fallback for non-Linux: best-effort exists()+rename. Race window is
-    # small and the caller will fall through to the copy path on failure.
+            return 'unsupported'
+    return 'unsupported'
+
+
+def _atomic_rename_noreplace(src: Path, dest: Path) -> bool:
+    """Atomically rename ``src`` to ``dest`` only if ``dest`` does not exist.
+
+    Returns True on success, False on any error (the caller falls back to
+    the copy path). Without renameat2 a best-effort exists()+rename is used.
+    """
+    status = atomic_rename_noreplace_status(src, dest)
+    if status == 'ok':
+        return True
+    if status != 'unsupported':
+        return False
     try:
-        if dest.exists():
+        if os.path.lexists(dest):
             return False
         os.rename(src, dest)
         return True
@@ -120,47 +145,57 @@ def check_infinite_recursion(sources: List[str], destination_dir: str) -> Option
 
     for source in sources:
         src_path = Path(os.path.abspath(source))
-
-        # Skip if source doesn't exist or is not a directory
-        if not src_path.exists() or not src_path.is_dir():
+        if src_path.is_symlink() or not src_path.is_dir():
             continue
-
-        # Check if destination is inside the source directory
         try:
-            # Use resolve() to handle symlinks and normalize paths
             resolved_dest = dest_path.resolve()
             resolved_src = src_path.resolve()
-
-            # Check if destination is the source itself or a subdirectory
-            if resolved_dest == resolved_src:
-                return f"Cannot copy '{src_path.name}' into itself."
-
-            # Check if destination is inside source
-            try:
-                resolved_dest.relative_to(resolved_src)
-                # If we get here, dest is inside src - this would cause infinite recursion
-                return f"Cannot copy '{src_path.name}' into its own subdirectory '{dest_path.name}'.\n\nThis would create an infinite loop."
-            except ValueError:
-                # dest is not inside src, this is fine
-                pass
-
         except (OSError, RuntimeError):
-            # If we can't resolve paths (broken symlinks, etc), skip check for this source
             continue
-
+        if resolved_dest == resolved_src:
+            return f"Cannot copy '{src_path.name}' into itself."
+        try:
+            resolved_dest.relative_to(resolved_src)
+        except ValueError:
+            continue
+        return (f"Cannot copy '{src_path.name}' into its own subfolder '{dest_path.name}'.\n\n"
+                "This would create an infinite loop.")
     return None
 
 
-def suggest_rename(dest_path: Path) -> Path:
+_COMPOUND_EXTENSIONS = ('.tar.gz', '.tar.bz2', '.tar.xz', '.tar.zst', '.tar.lz', '.tar.lzma', '.tar.Z')
+
+
+def split_extension(name: str):
+    """Split ``name`` into ``(stem, extension)`` the way users think of it.
+
+    ``archive.tar.gz`` -> (``archive``, ``.tar.gz``); ``.bashrc`` -> (``.bashrc``, ``''``);
+    ``photo.final.jpg`` -> (``photo.final``, ``.jpg``).
+    """
+    lowered = name.lower()
+    for ext in _COMPOUND_EXTENSIONS:
+        if lowered.endswith(ext.lower()) and len(name) > len(ext):
+            return name[:-len(ext)], name[-len(ext):]
+    dot = name.rfind('.')
+    if dot <= 0:  # no extension, or a hidden file without one
+        return name, ''
+    return name[:dot], name[dot:]
+
+
+def suggest_rename(dest_path: Path, start: int = 1) -> Path:
+    """Return the first free ``name (N).ext`` sibling of ``dest_path``."""
     parent = dest_path.parent
-    stem = dest_path.stem
-    suffix = dest_path.suffix
-    n = 2
+    stem, suffix = split_extension(dest_path.name)
+    n = start
     while True:
         candidate = parent / f"{stem} ({n}){suffix}"
-        if not candidate.exists():
+        if not os.path.lexists(candidate):
             return candidate
         n += 1
+
+
+def _describe(error: OSError) -> str:
+    return error.strerror or str(error)
 
 
 @dataclass
@@ -170,11 +205,80 @@ class ConflictDecision:
     new_path: Optional[Path] = None
 
 
-class FileTransferTask(QObject):
-    progress_changed = pyqtSignal(int, int)  # done, total
+class _TaskBase(QObject):
+    # ``object`` instead of ``int``: PyQt maps ``int`` to a 32-bit C++ int,
+    # which silently wraps for transfers larger than 2 GiB.
+    progress_changed = pyqtSignal(object, object)  # done bytes, total bytes
     finished = pyqtSignal(bool, str)
     file_progress = pyqtSignal(str)
 
+    _emit_interval = 0.1  # seconds between progress signals
+
+    def __init__(self):
+        super().__init__()
+        self._cancel = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._total = 0
+        self._done = 0
+        self._last_progress_emit = 0.0
+        self._last_emit_monotonic = 0.0
+        self.errors: List[str] = []
+        self.created_paths: List[str] = []
+        self.description = ""
+
+    def start(self):
+        self._thread = threading.Thread(target=self._run_guarded, daemon=True)
+        self._thread.start()
+
+    def cancel(self):
+        self._cancel.set()
+
+    def is_cancelled(self) -> bool:
+        return self._cancel.is_set()
+
+    def _check_cancel(self):
+        if self._cancel.is_set():
+            raise TransferCancelled()
+
+    def _emit_progress(self, force: bool = False):
+        now = time.monotonic()
+        if force or (now - self._last_progress_emit) >= self._emit_interval:
+            self._last_progress_emit = now
+            self.progress_changed.emit(self._done, self._total)
+
+    def _run_guarded(self):
+        try:
+            self._run()
+        except TransferCancelled:
+            self.finished.emit(False, 'Cancelled')
+            return
+        except Exception as e:  # unexpected: report instead of dying silently
+            self.errors.append(str(e))
+        self._emit_progress(force=True)
+        if self._cancel.is_set():
+            self.finished.emit(False, 'Cancelled')
+        elif self.errors:
+            self.finished.emit(False, self.error_summary())
+        else:
+            self.finished.emit(True, '')
+
+    def error_summary(self) -> str:
+        if not self.errors:
+            return ''
+        if len(self.errors) == 1:
+            return self.errors[0]
+        shown = self.errors[:5]
+        more = len(self.errors) - len(shown)
+        text = f"{len(self.errors)} items failed:\n" + "\n".join(f"• {e}" for e in shown)
+        if more:
+            text += f"\n• … and {more} more"
+        return text
+
+    def _run(self):  # pragma: no cover - abstract
+        raise NotImplementedError
+
+
+class FileTransferTask(_TaskBase):
     def __init__(self, sources: List[str], destination_dir: str, move: bool,
                  conflict_callback: Optional[Callable[[Path, Path], ConflictDecision]] = None):
         super().__init__()
@@ -182,58 +286,43 @@ class FileTransferTask(QObject):
         self.destination_dir = os.path.abspath(destination_dir)
         self.move = move
         self.conflict_callback = conflict_callback
-        self._cancel = threading.Event()
-        self._thread: Optional[threading.Thread] = None
-        self._total = 0
-        self._done = 0
         self._apply_all_overwrite = False
         self._apply_all_skip = False
-        self._last_emit_monotonic = 0.0
-        self._emit_interval = 0.2  # seconds
-
-    def start(self):
-        self._thread = threading.Thread(target=self._run, daemon=True)
-        self._thread.start()
-
-    def cancel(self):
-        self._cancel.set()
+        verb = "Moving" if move else "Copying"
+        count = len(self.sources)
+        what = f"“{os.path.basename(self.sources[0])}”" if count == 1 else f"{count} items"
+        target = os.path.basename(self.destination_dir.rstrip('/')) or self.destination_dir
+        self.description = f"{verb} {what} to “{target}”"
 
     # Internal helpers
     def _enumerate(self):
         pairs = []
         for s in self.sources:
             p = Path(s)
-            if p.exists():
-                pairs.append((p, Path(self.destination_dir) / p.name, p.is_dir()))
+            if os.path.lexists(p):
+                is_dir = p.is_dir() and not p.is_symlink()
+                pairs.append((p, Path(self.destination_dir) / p.name, is_dir))
         return pairs
 
     def _compute_total(self, pairs):
         total = 0
-        for src, _dest, is_dir in pairs:
-            if is_dir:
-                for root, _dirs, files in os.walk(src):
-                    for f in files:
-                        fp = Path(root) / f
-                        try:
-                            total += fp.stat().st_size
-                        except OSError:
-                            pass
-            else:
-                try:
-                    total += src.stat().st_size
-                except OSError:
-                    pass
+        for src, _dest, _is_dir in pairs:
+            total += self._path_size(src)
+            if self._cancel.is_set():
+                break
         self._total = max(1, total)
 
     def _path_size(self, path: Path) -> int:
         """Return total byte size of a file or directory tree (best effort)."""
         try:
+            if path.is_symlink():
+                return 0
             if path.is_dir():
                 total = 0
                 for root, _dirs, files in os.walk(path):
                     for f in files:
                         try:
-                            total += (Path(root) / f).stat().st_size
+                            total += os.lstat(os.path.join(root, f)).st_size
                         except OSError:
                             pass
                 return total
@@ -241,56 +330,60 @@ class FileTransferTask(QObject):
         except OSError:
             return 0
 
+    def _record_error(self, path: Path, error) -> None:
+        reason = _describe(error) if isinstance(error, OSError) else str(error)
+        self.errors.append(f"{path.name}: {reason}")
+        if isinstance(error, OSError) and error.errno in _FATAL_ERRNOS:
+            # Disk full / read-only: every remaining item would fail too.
+            self._cancel.set()
+            raise _FatalTransferError(reason)
+
     def _run(self):
         try:
-            pairs = self._enumerate()
-            self._compute_total(pairs)
-            self.progress_changed.emit(0, self._total)
-            for src, dest, is_dir in pairs:
-                if self._cancel.is_set():
-                    raise RuntimeError('Cancelled')
+            self._run_items()
+        except _FatalTransferError:
+            pass
 
-                # Same-path no-op detection: cut+paste in same dir, or drag
-                # to current dir. Without this, the move post-copy unlink
-                # would delete the file we just "moved" onto itself.
-                if _same_path(src, dest):
-                    if self.move:
-                        # No-op move; account for size and continue.
-                        size = self._path_size(src)
-                        self._done += size
-                        self.progress_changed.emit(self._done, self._total)
-                        self.file_progress.emit(str(dest))
-                        continue
-                    # Copy in place: auto-rename so we don't clobber the source.
-                    dest = suggest_rename(dest)
+    def _run_items(self):
+        pairs = self._enumerate()
+        self._compute_total(pairs)
+        self._emit_progress(force=True)
+        for src, dest, is_dir in pairs:
+            self._check_cancel()
 
-                # Fast path: for move with no destination conflict, try an
-                # atomic rename. Use renameat2(RENAME_NOREPLACE) on Linux
-                # when available to close the TOCTOU window between
-                # exists()-check and rename(). Falls back to the copy +
-                # per-file delete path on EXDEV or any other OSError.
-                if self.move and not dest.exists():
-                    size = self._path_size(src)
-                    if _atomic_rename_noreplace(src, dest):
-                        self._done += size
-                        self.progress_changed.emit(self._done, self._total)
-                        self.file_progress.emit(str(dest))
-                        continue
+            # Same-path no-op detection: cut+paste in same dir, or drag
+            # to current dir. Without this, the move post-copy unlink
+            # would delete the file we just "moved" onto itself.
+            if _same_path(src, dest):
+                if self.move:
+                    self._done += self._path_size(src)
+                    self._emit_progress()
+                    self.file_progress.emit(str(dest))
+                    continue
+                # Copy in place: auto-rename so we don't clobber the source.
+                dest = suggest_rename(dest)
 
-                # Conflict resolution happens inside the copier (exactly once per item).
-                # Per-file move semantics: _copy_file / _copy_dir_with_conflicts
-                # remove each successfully-copied source themselves, so files
-                # the user chose to skip are NOT deleted from the source.
-                if is_dir:
-                    self._copy_dir_with_conflicts(src, dest)
-                else:
-                    self._copy_file(src, dest)
-            self.finished.emit(True, '')
-        except Exception as e:
-            if str(e) == 'Cancelled':
-                self.finished.emit(False, 'Cancelled')
+            # Fast path: an atomic rename for moves without a conflict.
+            # Falls back to copy + per-file delete on EXDEV or any error.
+            if self.move and not os.path.lexists(dest):
+                size = self._path_size(src)
+                if _atomic_rename_noreplace(src, dest):
+                    self._done += size
+                    self._emit_progress()
+                    self.created_paths.append(str(dest))
+                    self.file_progress.emit(str(dest))
+                    continue
+
+            # Conflict resolution happens inside the copier (exactly once per
+            # item). Per-file move semantics: each successfully copied source
+            # file is removed individually, so skipped files are never deleted.
+            if is_dir:
+                self._copy_dir_with_conflicts(src, dest)
             else:
-                self.finished.emit(False, str(e))
+                self._copy_file(src, dest)
+            final = getattr(self, '_last_resolved_dest', None)
+            if final is not None:
+                self.created_paths.append(str(final))
 
     def _resolve_conflict(self, src: Path, dest: Path) -> Optional[Path]:
         """Resolve a destination conflict, prompting the user if needed.
@@ -299,14 +392,12 @@ class FileTransferTask(QObject):
         Sets the cancel flag if the user picks 'cancel'.
         Honors the 'apply to all' flags for overwrite and skip.
         """
-        if not dest.exists():
+        if not os.path.lexists(dest):
             return dest
 
-        # Type-mismatch protection: if the source and existing destination
-        # are different kinds (file vs directory), do NOT honor a previous
-        # 'apply to all overwrite' decision \u2014 silently rmtree-ing a
-        # directory to make room for a single file is a data-loss footgun.
-        # Always re-prompt in that case.
+        # Type-mismatch protection: never honor an earlier 'overwrite all'
+        # when file vs. directory differ; replacing a directory tree with a
+        # single file is a data-loss footgun. Always re-prompt instead.
         try:
             src_is_dir = src.is_dir() and not src.is_symlink()
             dst_is_dir = dest.is_dir() and not dest.is_symlink()
@@ -322,31 +413,21 @@ class FileTransferTask(QObject):
 
         decision = None
         if self.conflict_callback:
-            try:
-                decision = self.conflict_callback(dest, src)
-            except TypeError:
-                # Backward compatibility: callback expecting two params but ignoring second
-                decision = self.conflict_callback(dest, dest)  # type: ignore
+            decision = self.conflict_callback(dest, src)
         if not decision:
             decision = ConflictDecision('rename')
 
         if decision.action == 'overwrite':
-            # Never let an 'apply to all' propagate from a type-mismatch
-            # decision; the next file might be homogeneous and shouldn't
-            # inherit a destructive choice.
             if decision.apply_all and not type_mismatch:
                 self._apply_all_overwrite = True
             return dest
         if decision.action == 'rename':
             new_path = decision.new_path or suggest_rename(dest)
             # SECURITY: confine the renamed target to dest.parent to prevent
-            # path-traversal via crafted new_name (e.g. '../../etc/passwd').
-            # If the proposed path escapes the destination directory, fall
-            # back to a safe auto-suggested name.
+            # path traversal via a crafted name (e.g. '../../etc/passwd').
             if not _is_safe_sibling(new_path, dest):
                 new_path = suggest_rename(dest)
-            # Defensive: if proposed rename also exists, fall back to suggest_rename
-            if new_path.exists():
+            if os.path.lexists(new_path):
                 new_path = suggest_rename(dest)
             return new_path
         if decision.action == 'skip':
@@ -371,99 +452,105 @@ class FileTransferTask(QObject):
         or if the user skipped this directory entirely. The return value is
         used to decide whether the source can be removed for moves.
         """
-        # If the source is itself a symlink, copy it as a symlink rather
-        # than recursing into its target (avoids cycles and preserves
-        # link semantics). For top-level symlinked directories, _enumerate
-        # currently treats them as directories; handle that here.
+        self._last_resolved_dest = None
         if src.is_symlink():
             return self._copy_symlink(src, dest)
 
         resolved = self._resolve_conflict(src, dest)
         if resolved is None:
-            return False  # skip
+            self._check_cancel()
+            return False  # skipped
         dest = resolved
 
-        # Type-mismatch guard: cannot create a directory where a file exists
-        if dest.exists() and not dest.is_dir():
-            # User chose 'overwrite' on a file with a directory source — replace it
+        # Type mismatch: the user explicitly chose to replace a file with
+        # this directory.
+        if os.path.lexists(dest) and (dest.is_symlink() or not dest.is_dir()):
             try:
                 dest.unlink()
-            except OSError:
+            except OSError as e:
+                self._record_error(dest, e)
                 return False
 
         try:
             dest.mkdir(parents=True, exist_ok=True)
-        except OSError:
+        except OSError as e:
+            self._record_error(dest, e)
             return False
+        top_dest = dest
 
         try:
-            entries = list(src.iterdir())
-        except OSError:
-            entries = []
+            entries = sorted(src.iterdir(), key=lambda p: p.name)
+        except OSError as e:
+            self._record_error(src, e)
+            return False
         all_copied = True
         for entry in entries:
-            if self._cancel.is_set():
-                raise RuntimeError('Cancelled')
+            self._check_cancel()
             target = dest / entry.name
-            # SECURITY: do not follow symlinks into arbitrary places (could
-            # produce cycles or copy unrelated trees). Recreate the symlink
-            # at the destination instead.
+            # Recreate symlinks rather than following them (no cycles, no
+            # copying of unrelated trees).
             if entry.is_symlink():
-                if not self._copy_symlink(entry, target):
-                    all_copied = False
-                continue
-            if entry.is_dir():
-                if not self._copy_dir_with_conflicts(entry, target):
-                    all_copied = False
+                ok = self._copy_symlink(entry, target)
+            elif entry.is_dir():
+                ok = self._copy_dir_with_conflicts(entry, target)
             else:
-                if not self._copy_file(entry, target):
-                    all_copied = False
+                ok = self._copy_file(entry, target)
+            if not ok:
+                all_copied = False
+
+        try:
+            shutil.copystat(src, dest)
+        except OSError:
+            pass
 
         # For moves: remove the now-empty source dir. rmdir only succeeds
-        # if every child was copied (and removed). If the user skipped any
-        # child, the source dir keeps the skipped file(s) and is preserved.
+        # if every child was moved; skipped children keep it alive.
         if self.move and all_copied:
             try:
                 src.rmdir()
             except OSError:
-                # Non-empty (skipped children) or permission issue — leave it.
                 all_copied = False
+        self._last_resolved_dest = top_dest
         return all_copied
 
     def _copy_file(self, src: Path, dest: Path) -> bool:
-        """Copy a single file. Returns True on success, False if skipped.
+        """Copy a single file. Returns True on success, False if skipped/failed.
 
         For moves, the source file is removed after a successful copy of
         *this* file (per-file move semantics). This guarantees that files
         the user chose to skip are never deleted from the source.
         """
-        # Symlinks: recreate at destination instead of dereferencing.
+        self._last_resolved_dest = None
         if src.is_symlink():
             return self._copy_symlink(src, dest)
 
         resolved = self._resolve_conflict(src, dest)
         if resolved is None:
+            self._check_cancel()
             return False
         dest = resolved
 
-        # Same-file no-op (covers in-tree corner cases beyond top-level
-        # detection in _run, e.g. when 'overwrite' resolves to the source).
+        # Same-file no-op (e.g. 'overwrite' resolving onto the source).
         if _same_path(src, dest):
-            # Account for the size so progress completes; do NOT delete src.
             try:
                 self._done += src.stat().st_size
             except OSError:
                 pass
-            self.progress_changed.emit(self._done, self._total)
+            self._emit_progress()
             self.file_progress.emit(str(dest))
+            self._last_resolved_dest = dest
             return True
 
-        # Type-mismatch guard: cannot write a file where a directory exists
-        if dest.exists() and dest.is_dir() and not dest.is_symlink():
-            # SAFETY: refuse to silently rmtree a non-empty directory just
-            # to drop a file in its place. The conflict dialog disables
-            # this case in the UI; reaching it means a programmatic caller
-            # forced an overwrite. Skip rather than destroy user data.
+        try:
+            src_stat = os.lstat(src)
+        except OSError as e:
+            self._record_error(src, e)
+            return False
+
+        # Type-mismatch guard: never silently rmtree a non-empty directory to
+        # drop a file in its place. The conflict dialog disallows this case;
+        # reaching it means a programmatic caller forced an overwrite.
+        if os.path.lexists(dest) and dest.is_dir() and not dest.is_symlink():
             try:
                 has_content = any(dest.iterdir())
             except OSError:
@@ -471,98 +558,169 @@ class FileTransferTask(QObject):
             if has_content:
                 return False
             try:
-                shutil.rmtree(dest)
-            except OSError:
+                dest.rmdir()
+            except OSError as e:
+                self._record_error(dest, e)
                 return False
 
-        # Use a process-unique .part filename to avoid clobbering concurrent / leftover transfers
-        temp = dest.with_suffix(dest.suffix + f'.part.{os.getpid()}.{id(self)}')
+        if not stat.S_ISREG(src_stat.st_mode):
+            return self._copy_special(src, dest, src_stat)
+
+        # Same filesystem move: rename instead of copying the data.
+        if self.move and self._try_rename_into_place(src, dest, src_stat.st_size):
+            self._last_resolved_dest = dest
+            return True
+
+        # Short, unique temp name: appending to long names could exceed
+        # NAME_MAX (255 bytes) and make the copy fail.
+        temp = dest.parent / f".litterbox-{uuid.uuid4().hex[:16]}.part"
         try:
-            with open(src, 'rb') as rf, open(temp, 'wb') as wf:
+            with open(src, 'rb') as rf, open(temp, 'xb') as wf:
                 while True:
-                    if self._cancel.is_set():
-                        raise RuntimeError('Cancelled')
+                    self._check_cancel()
                     chunk = rf.read(CHUNK_SIZE)
                     if not chunk:
                         break
                     wf.write(chunk)
                     self._done += len(chunk)
-                    self.progress_changed.emit(self._done, self._total)
-                    # Throttle file_progress to reduce UI repaint pressure
+                    self._emit_progress()
                     now = time.monotonic()
-                    if (now - self._last_emit_monotonic) >= self._emit_interval:
+                    if (now - self._last_emit_monotonic) >= 0.2:
                         self._last_emit_monotonic = now
                         self.file_progress.emit(str(dest))
             try:
                 shutil.copystat(src, temp)
             except OSError:
                 pass
-            os.replace(temp, dest)  # atomic; overwrites destination on POSIX
-            # For move: remove the source file now that the copy succeeded.
-            # Defensive: never unlink if src and dest resolve to the same
-            # path (would lose the only copy of the data).
-            if self.move and not _same_path(src, dest):
-                try:
-                    src.unlink()
-                except OSError:
-                    pass
-            # Final emit for this file
-            self.file_progress.emit(str(dest))
-            return True
-        except Exception:
-            try:
-                if temp.exists():
-                    temp.unlink()
-            except OSError:
-                pass
+            os.replace(temp, dest)  # atomic; replaces the destination on POSIX
+        except TransferCancelled:
+            self._remove_quietly(temp)
             raise
-
-    def _copy_symlink(self, src: Path, dest: Path) -> bool:
-        """Recreate a symlink at ``dest`` pointing to the same target as ``src``.
-
-        Never follows the link. Returns True on success or no-op skip handling,
-        False if the operation could not be completed.
-        """
-        try:
-            link_target = os.readlink(src)
-        except OSError:
-            return False
-
-        # Conflict resolution if something already lives at dest.
-        if dest.exists() or dest.is_symlink():
-            resolved = self._resolve_conflict(src, dest)
-            if resolved is None:
-                return False
-            dest = resolved
-            # Remove existing entry if we're going to overwrite.
-            if dest.exists() or dest.is_symlink():
-                try:
-                    if dest.is_symlink() or dest.is_file():
-                        dest.unlink()
-                    elif dest.is_dir():
-                        shutil.rmtree(dest)
-                except OSError:
-                    return False
-
-        try:
-            os.symlink(link_target, dest)
-        except OSError:
+        except OSError as e:
+            self._remove_quietly(temp)
+            self._record_error(src, e)
             return False
 
         if self.move and not _same_path(src, dest):
             try:
                 src.unlink()
-            except OSError:
-                pass
+            except OSError as e:
+                self._record_error(src, e)
+                return False
+        self.file_progress.emit(str(dest))
+        self._last_resolved_dest = dest
+        return True
+
+    def _try_rename_into_place(self, src: Path, dest: Path, size: int) -> bool:
+        """Move ``src`` onto ``dest`` with rename(2) when on the same filesystem."""
+        try:
+            if os.lstat(src).st_dev != os.stat(dest.parent).st_dev:
+                return False
+        except OSError:
+            return False
+        try:
+            if os.path.lexists(dest):
+                os.replace(src, dest)  # user chose to overwrite
+            elif not _atomic_rename_noreplace(src, dest):
+                return False
+        except OSError:
+            return False
+        self._done += size
+        self._emit_progress()
         self.file_progress.emit(str(dest))
         return True
 
+    def _copy_special(self, src: Path, dest: Path, src_stat: os.stat_result) -> bool:
+        """Handle FIFOs and other non-regular files without blocking on them."""
+        if stat.S_ISFIFO(src_stat.st_mode):
+            try:
+                if os.path.lexists(dest):
+                    dest.unlink()
+                os.mkfifo(dest, stat.S_IMODE(src_stat.st_mode))
+            except OSError as e:
+                self._record_error(src, e)
+                return False
+            if self.move:
+                try:
+                    src.unlink()
+                except OSError as e:
+                    self._record_error(src, e)
+                    return False
+            self._last_resolved_dest = dest
+            return True
+        self.errors.append(f"{src.name}: special files (sockets, devices) cannot be copied")
+        return False
 
-class DownloadTask(QObject):
+    @staticmethod
+    def _remove_quietly(path: Path):
+        try:
+            if os.path.lexists(path):
+                path.unlink()
+        except OSError:
+            pass
+
+    def _copy_symlink(self, src: Path, dest: Path) -> bool:
+        """Recreate a symlink at ``dest`` pointing to the same target as ``src``.
+
+        Never follows the link. Returns True on success, False if the item
+        was skipped or could not be created.
+        """
+        self._last_resolved_dest = None
+        try:
+            link_target = os.readlink(src)
+        except OSError as e:
+            self._record_error(src, e)
+            return False
+
+        if os.path.lexists(dest):
+            resolved = self._resolve_conflict(src, dest)
+            if resolved is None:
+                self._check_cancel()
+                return False
+            dest = resolved
+            if os.path.lexists(dest):
+                try:
+                    if dest.is_symlink() or not dest.is_dir():
+                        dest.unlink()
+                    else:
+                        # Replacing a real directory with a link: only when empty.
+                        dest.rmdir()
+                except OSError as e:
+                    self._record_error(dest, e)
+                    return False
+
+        try:
+            os.symlink(link_target, dest)
+        except OSError as e:
+            self._record_error(src, e)
+            return False
+
+        if self.move and not _same_path(src, dest):
+            try:
+                src.unlink()
+            except OSError as e:
+                self._record_error(src, e)
+                return False
+        self.file_progress.emit(str(dest))
+        self._last_resolved_dest = dest
+        return True
+
+
+class _FatalTransferError(Exception):
+    pass
+
+
+def _user_agent() -> str:
+    try:
+        from PyQt6.QtCore import QCoreApplication
+        version = QCoreApplication.applicationVersion()
+    except Exception:
+        version = ""
+    return f"LitterBox/{version or '1.0'}"
+
+
+class DownloadTask(_TaskBase):
     """Task for downloading files from remote URLs."""
-    progress_changed = pyqtSignal(int, int)
-    finished = pyqtSignal(bool, str)
-    file_progress = pyqtSignal(str)
 
     def __init__(self, urls: List[str], destination_dir: str,
                  conflict_callback: Optional[Callable[[Path, Path], ConflictDecision]] = None):
@@ -570,24 +728,19 @@ class DownloadTask(QObject):
         self.sources = list(urls)
         self.destination_dir = os.path.abspath(destination_dir)
         self.conflict_callback = conflict_callback
-        self._cancel = threading.Event()
-        self._thread: Optional[threading.Thread] = None
         self._total = 1
-        self._done = 0
         self._apply_all_overwrite = False
-
-    def start(self):
-        self._thread = threading.Thread(target=self._run, daemon=True)
-        self._thread.start()
-
-    def cancel(self):
-        self._cancel.set()
+        target = os.path.basename(self.destination_dir.rstrip('/')) or self.destination_dir
+        count = len(self.sources)
+        self.description = (f"Downloading {count} item{'s' if count != 1 else ''} to “{target}”")
 
     def _compute_total_estimate(self):
         total = 0
         for url in self.sources:
+            if not self._is_allowed(url):
+                continue
             try:
-                request = urllib.request.Request(url, method='HEAD')
+                request = urllib.request.Request(url, method='HEAD', headers={'User-Agent': _user_agent()})
                 with urllib.request.urlopen(request, timeout=10) as response:
                     length = response.headers.get('Content-Length')
                     if length and length.isdigit():
@@ -596,51 +749,53 @@ class DownloadTask(QObject):
                 continue
         self._total = max(total, 1)
 
+    @staticmethod
+    def _is_allowed(url: str) -> bool:
+        return urllib.parse.urlparse(url).scheme.lower() in _ALLOWED_DOWNLOAD_SCHEMES
+
     def _run(self):
-        try:
-            self._compute_total_estimate()
-            self.progress_changed.emit(0, self._total)
-            for index, url in enumerate(self.sources):
-                if self._cancel.is_set():
-                    raise RuntimeError('Cancelled')
+        self._compute_total_estimate()
+        self._emit_progress(force=True)
+        for index, url in enumerate(self.sources):
+            self._check_cancel()
+            if not self._is_allowed(url):
+                self.errors.append(f"{url}: only http, https and ftp addresses can be downloaded")
+                continue
+            try:
                 self._download_single(index, url)
-            self.finished.emit(True, '')
-        except Exception as e:
-            if str(e) == 'Cancelled':
-                self.finished.emit(False, 'Cancelled')
-            else:
-                self.finished.emit(False, str(e))
+            except TransferCancelled:
+                raise
+            except Exception as e:
+                self.errors.append(f"{url}: {e}")
 
     def _download_single(self, index: int, url: str):
-        request = urllib.request.Request(url, headers={'User-Agent': 'LitterBox/1.0'})
+        request = urllib.request.Request(url, headers={'User-Agent': _user_agent()})
         with urllib.request.urlopen(request, timeout=30) as response:
             filename = self._derive_filename(index, url, response)
             final_dest = Path(self.destination_dir) / filename
-            temp_file = tempfile.NamedTemporaryFile(delete=False, dir=self.destination_dir, suffix='.download')
+            temp_file = tempfile.NamedTemporaryFile(delete=False, dir=self.destination_dir,
+                                                    prefix='.litterbox-', suffix='.download')
             temp_path = Path(temp_file.name)
             try:
                 with temp_file:
                     while True:
-                        if self._cancel.is_set():
-                            raise RuntimeError('Cancelled')
+                        self._check_cancel()
                         chunk = response.read(CHUNK_SIZE)
                         if not chunk:
                             break
                         temp_file.write(chunk)
                         self._done += len(chunk)
                         self._total = max(self._total, self._done)
-                        self.progress_changed.emit(self._done, max(self._total, 1))
+                        self._emit_progress()
                         self.file_progress.emit(str(final_dest))
-            except Exception:
-                try:
-                    if temp_path.exists():
-                        temp_path.unlink()
-                except OSError:
-                    pass
+            except BaseException:
+                FileTransferTask._remove_quietly(temp_path)
                 raise
         self._finalize_download(temp_path, final_dest)
 
     def _derive_filename(self, index: int, url: str, response):
+        from core.file_operations import validate_filename
+        candidates = []
         disposition = response.headers.get('Content-Disposition', '')
         if disposition:
             match = re.search(r'filename\*?=([^;]+)', disposition, flags=re.IGNORECASE)
@@ -648,20 +803,21 @@ class DownloadTask(QObject):
                 name = match.group(1).strip().strip('"')
                 if name.lower().startswith("utf-8''"):
                     name = name[7:]
-                candidate = os.path.basename(urllib.parse.unquote(name))
-                if candidate:
-                    return candidate
+                candidates.append(urllib.parse.unquote(name))
         parsed = urllib.parse.urlparse(url)
         if parsed.path:
-            candidate = os.path.basename(parsed.path.rstrip('/'))
-            candidate = urllib.parse.unquote(candidate)
-            if candidate:
+            candidates.append(urllib.parse.unquote(parsed.path.rstrip('/')))
+        for raw in candidates:
+            candidate = os.path.basename(raw.replace('\\', '/')).strip()
+            if candidate.startswith('.'):
+                candidate = candidate.lstrip('.')  # never create hidden files from a URL
+            if candidate and validate_filename(candidate) is None:
                 return candidate
         return f'downloaded-file-{index + 1}'
 
     def _finalize_download(self, temp_path: Path, final_dest: Path):
         dest = final_dest
-        if dest.exists():
+        if os.path.lexists(dest):
             if self._apply_all_overwrite:
                 self._overwrite_existing(dest)
             else:
@@ -671,32 +827,28 @@ class DownloadTask(QObject):
                         self._apply_all_overwrite = True
                     self._overwrite_existing(dest)
                 elif decision.action == 'rename':
-                    dest = decision.new_path or suggest_rename(dest)
-                elif decision.action == 'skip':
-                    temp_path.unlink(missing_ok=True)
-                    return
+                    new_path = decision.new_path or suggest_rename(dest)
+                    if not _is_safe_sibling(new_path, dest) or os.path.lexists(new_path):
+                        new_path = suggest_rename(dest)
+                    dest = new_path
                 elif decision.action == 'cancel':
                     temp_path.unlink(missing_ok=True)
                     self._cancel.set()
-                    raise RuntimeError('Cancelled')
-                else:
+                    raise TransferCancelled()
+                else:  # skip / unknown
                     temp_path.unlink(missing_ok=True)
                     return
-        dest.parent.mkdir(parents=True, exist_ok=True)
         try:
             temp_path.replace(dest)
         except Exception:
-            try:
-                if temp_path.exists():
-                    temp_path.unlink()
-            except OSError:
-                pass
+            FileTransferTask._remove_quietly(temp_path)
             raise
+        self.created_paths.append(str(dest))
         self.file_progress.emit(str(dest))
 
     def _overwrite_existing(self, dest: Path):
         try:
-            if dest.is_dir():
+            if dest.is_dir() and not dest.is_symlink():
                 shutil.rmtree(dest)
             else:
                 dest.unlink()
@@ -706,10 +858,7 @@ class DownloadTask(QObject):
     def _request_conflict(self, existing: Path, temp_source: Path) -> ConflictDecision:
         decision = None
         if self.conflict_callback:
-            try:
-                decision = self.conflict_callback(existing, temp_source)
-            except TypeError:
-                decision = self.conflict_callback(existing, existing)  # type: ignore
+            decision = self.conflict_callback(existing, temp_source)
         if not decision:
             decision = ConflictDecision('rename')
         if decision.action == 'rename' and not decision.new_path:
@@ -731,23 +880,27 @@ class FileTransferManager(QObject):
         """
         return check_infinite_recursion(sources, destination_dir)
 
-    def start_transfer(self, sources: List[str], destination_dir: str, move: bool,
-                       conflict_callback=None) -> FileTransferTask:
-        task = FileTransferTask(sources, destination_dir, move, conflict_callback)
+    def _register(self, task):
         self._tasks.append(task)
         task.finished.connect(lambda *_: self._tasks.remove(task) if task in self._tasks else None)
         self.task_added.emit(task)
         task.start()
         return task
+
+    def start_transfer(self, sources: List[str], destination_dir: str, move: bool,
+                       conflict_callback=None) -> FileTransferTask:
+        return self._register(FileTransferTask(sources, destination_dir, move, conflict_callback))
 
     def start_download(self, urls: List[str], destination_dir: str,
                        conflict_callback=None) -> DownloadTask:
-        task = DownloadTask(urls, destination_dir, conflict_callback)
-        self._tasks.append(task)
-        task.finished.connect(lambda *_: self._tasks.remove(task) if task in self._tasks else None)
-        self.task_added.emit(task)
-        task.start()
-        return task
+        return self._register(DownloadTask(urls, destination_dir, conflict_callback))
 
     def active_tasks(self):
         return list(self._tasks)
+
+    def cancel_all(self):
+        for task in list(self._tasks):
+            try:
+                task.cancel()
+            except RuntimeError:
+                pass

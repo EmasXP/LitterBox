@@ -199,7 +199,7 @@ class TestApplyToAll:
         # Original must be untouched
         assert (dst_dir / "foo.txt").read_text() == "OLD"
         # Renamed copy must exist
-        assert (dst_dir / "foo (2).txt").read_text() == "NEW"
+        assert (dst_dir / "foo (1).txt").read_text() == "NEW"
 
 
 class TestMoveSemantics:
@@ -352,11 +352,24 @@ class TestSuggestRename:
 
     def test_suggest_rename_skips_existing(self, tmp_path):
         (tmp_path / "foo.txt").write_text("a")
-        (tmp_path / "foo (2).txt").write_text("b")
+        (tmp_path / "foo (1).txt").write_text("b")
         suggested = suggest_rename(tmp_path / "foo.txt")
-        assert suggested.name == "foo (3).txt"
+        assert suggested.name == "foo (2).txt"
 
     def test_suggest_rename_no_extension(self, tmp_path):
         (tmp_path / "Makefile").write_text("a")
         suggested = suggest_rename(tmp_path / "Makefile")
-        assert suggested.name == "Makefile (2)"
+        assert suggested.name == "Makefile (1)"
+
+    def test_suggest_rename_keeps_compound_extension(self, tmp_path):
+        (tmp_path / "backup.tar.gz").write_text("a")
+        assert suggest_rename(tmp_path / "backup.tar.gz").name == "backup (1).tar.gz"
+
+    def test_suggest_rename_hidden_file(self, tmp_path):
+        (tmp_path / ".bashrc").write_text("a")
+        assert suggest_rename(tmp_path / ".bashrc").name == ".bashrc (1)"
+
+    def test_suggest_rename_counts_broken_symlinks_as_taken(self, tmp_path):
+        (tmp_path / "a.txt").write_text("a")
+        (tmp_path / "a (1).txt").symlink_to(tmp_path / "missing")
+        assert suggest_rename(tmp_path / "a.txt").name == "a (2).txt"

@@ -118,9 +118,17 @@ class TestInfiniteRecursionDetection:
         subdir = real_source / "subdir"
         subdir.mkdir()
 
-        # Try to copy via symlink into the real subdirectory
+        # Copying the *link* into the real subdirectory is safe: transfers
+        # recreate symlinks instead of recursing into their targets.
         error = check_infinite_recursion([str(link_to_source)], str(subdir))
-        assert error is not None
+        assert error is None
+
+        # Copying the real directory into its own subdirectory is not.
+        assert check_infinite_recursion([str(real_source)], str(subdir)) is not None
+        # Nor is reaching the source through a symlinked destination.
+        link_to_subdir = tmp_path / "link_to_subdir"
+        link_to_subdir.symlink_to(subdir)
+        assert check_infinite_recursion([str(real_source)], str(link_to_subdir)) is not None
 
     def test_absolute_vs_relative_paths(self, tmp_path):
         """Test that both absolute and relative paths are handled correctly."""

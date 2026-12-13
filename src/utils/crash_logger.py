@@ -2,18 +2,19 @@
 Crash logging utility for LitterBox
 Logs fatal exceptions with timestamps and stack traces to a log file.
 """
+import os
 import sys
+import threading
 import traceback
 from datetime import datetime
 from pathlib import Path
-import os
 
 
 class CrashLogger:
     """Logger for fatal crashes and exceptions"""
 
     # Log file location in user's cache/config directory
-    LOG_DIR = Path.home() / ".local" / "share" / "litterbox"
+    LOG_DIR = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share")) / "litterbox"
     LOG_FILE = LOG_DIR / "crash.log"
     MAX_LOG_SIZE = 5 * 1024 * 1024  # 5 MB
 
@@ -89,8 +90,19 @@ class CrashLogger:
 
     @classmethod
     def install_exception_handler(cls):
-        """Install the crash logger as the global exception handler"""
+        """Install the crash logger for the main thread and worker threads.
+
+        With a custom ``sys.excepthook`` PyQt reports exceptions raised in
+        slots instead of aborting the process, so the app keeps running.
+        """
         sys.excepthook = cls.log_exception
+
+        def _thread_hook(args):
+            if args.exc_type is SystemExit:
+                return
+            cls.log_exception(args.exc_type, args.exc_value, args.exc_traceback)
+
+        threading.excepthook = _thread_hook
 
     @classmethod
     def get_log_path(cls) -> str:

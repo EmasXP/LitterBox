@@ -1,14 +1,47 @@
 """
 Places management for LitterBox
 
-Implements XDG User Directories standard and GTK bookmarks support,
-following the same patterns used by Nautilus, Dolphin, and other Linux file managers.
+Implements the XDG User Directories standard plus bookmark support shared
+with other file managers:
+
+- GTK bookmarks (``$XDG_CONFIG_HOME/gtk-3.0/bookmarks``), used by
+  Nautilus, Nemo, Thunar, Caja and GTK file choosers (read/write)
+- KDE places (``$XDG_DATA_HOME/user-places.xbel``), used by Dolphin and
+  the KDE file dialog (read-only; user-added local folders)
 """
 import os
 import subprocess
+import tempfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import List, Tuple, Optional
-from urllib.parse import unquote, urlparse
+from typing import List, Optional
+from urllib.parse import quote, unquote, urlparse
+
+
+def _config_home() -> Path:
+    return Path(os.environ.get('XDG_CONFIG_HOME') or (Path.home() / '.config'))
+
+
+def _data_home() -> Path:
+    return Path(os.environ.get('XDG_DATA_HOME') or (Path.home() / '.local' / 'share'))
+
+
+def path_to_uri(path: str) -> str:
+    """Encode a local path as a ``file://`` URI (spaces etc. percent-encoded)."""
+    return 'file://' + quote(path, safe="/!$&'()*+,;=:@~-._")
+
+
+def uri_to_path(uri: str) -> Optional[str]:
+    """Decode a ``file://`` URI to a local path, or None for other schemes."""
+    if not uri.startswith('file://'):
+        return None
+    try:
+        parsed = urlparse(uri)
+    except ValueError:
+        return None
+    if parsed.netloc not in ('', 'localhost'):
+        return None
+    return unquote(parsed.path) or None
 
 
 class PlaceItem:
@@ -19,7 +52,7 @@ class PlaceItem:
         Args:
             name: Display name for the place
             path: Absolute path to the directory
-            icon: Optional icon name (for future use)
+            icon: Optional icon name
             builtin: True if this is a standard XDG directory
         """
         self.name = name
@@ -37,23 +70,10 @@ class PlaceItem:
 
 class PlacesManager:
     """
-    Manages the Places sidebar entries using XDG standards.
+    Manages the Places entries using XDG standards.
 
-    This follows the freedesktop.org XDG User Directories specification:
-    - Uses xdg-user-dir command to get standard directories
-    - Reads ~/.config/user-dirs.dirs as fallback
-    - Supports GTK bookmarks from ~/.config/gtk-3.0/bookmarks
-    - Allows custom bookmarks (planned for future)
-
-    Standard XDG directories include:
-    - DESKTOP
-    - DOCUMENTS
-    - DOWNLOAD
-    - MUSIC
-    - PICTURES
-    - VIDEOS
-    - TEMPLATES (optional)
-    - PUBLICSHARE (optional)
+    Standard XDG directories: DESKTOP, DOCUMENTS, DOWNLOAD, MUSIC, PICTURES,
+    VIDEOS, TEMPLATES (optional), PUBLICSHARE (optional).
     """
 
     # Standard XDG directory types in the order they should appear
@@ -72,313 +92,204 @@ class PlacesManager:
         self._xdg_dirs_cache: Optional[List[PlaceItem]] = None
         self._bookmarks_cache: Optional[List[PlaceItem]] = None
 
+    @staticmethod
+    def bookmarks_file() -> Path:
+        return _config_home() / 'gtk-3.0' / 'bookmarks'
+
     def get_xdg_user_dir(self, dir_type: str) -> Optional[str]:
-        """
-        Get an XDG user directory path using xdg-user-dir command.
-
-        Args:
-            dir_type: XDG directory type (e.g., 'DESKTOP', 'DOCUMENTS')
-
-        Returns:
-            Absolute path to the directory, or None if not available
-        """
+        """Get an XDG user directory path using the ``xdg-user-dir`` command."""
         try:
             result = subprocess.run(
                 ['xdg-user-dir', dir_type],
-                capture_output=True,
-                text=True,
-                timeout=2,
-                check=False
+                capture_output=True, text=True, timeout=2, check=False
             )
-
             if result.returncode == 0:
                 path = result.stdout.strip()
-                # xdg-user-dir returns the home directory if the type is not configured
-                # We check if it's different from HOME to avoid duplicates
-                home = str(Path.home())
-                if path and path != home:
+                # xdg-user-dir returns $HOME for unconfigured types.
+                if path and path != str(Path.home()):
                     return path
-
         except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
             pass
-
         return None
 
     def _parse_user_dirs_file(self) -> dict:
-        """
-        Parse ~/.config/user-dirs.dirs file as fallback.
-
-        Returns:
-            Dictionary mapping XDG_*_DIR to paths
-        """
+        """Parse ``user-dirs.dirs`` (the file xdg-user-dir itself reads)."""
         dirs = {}
-        config_file = Path.home() / '.config' / 'user-dirs.dirs'
-
+        config_file = _config_home() / 'user-dirs.dirs'
         if not config_file.exists():
             return dirs
-
+        home = str(Path.home())
         try:
             with open(config_file, 'r', encoding='utf-8') as f:
                 for line in f:
                     line = line.strip()
-                    # Skip comments and empty lines
-                    if not line or line.startswith('#'):
+                    if not line or line.startswith('#') or '=' not in line:
                         continue
-
-                    # Parse lines like: XDG_DESKTOP_DIR="$HOME/Desktop"
-                    if '=' in line:
-                        key, value = line.split('=', 1)
-                        key = key.strip()
-                        value = value.strip().strip('"\'')
-
-                        # Expand $HOME
-                        if value.startswith('$HOME/'):
-                            value = str(Path.home() / value[6:])
-
-                        dirs[key] = value
-
-        except (OSError, IOError):
+                    key, value = line.split('=', 1)
+                    value = value.strip().strip('"\'')
+                    if value == '$HOME':
+                        value = home
+                    elif value.startswith('$HOME/'):
+                        value = str(Path(home) / value[6:])
+                    elif not value.startswith('/'):
+                        continue  # spec: only absolute or $HOME-relative paths
+                    dirs[key.strip()] = value
+        except (OSError, UnicodeDecodeError):
             pass
-
         return dirs
 
     def get_xdg_directories(self, force_refresh: bool = False) -> List[PlaceItem]:
-        """
-        Get all XDG user directories.
-
-        Args:
-            force_refresh: If True, bypass cache and re-fetch directories
-
-        Returns:
-            List of PlaceItem objects for XDG directories that exist
-        """
+        """Home, the XDG user directories that exist, and the filesystem root."""
         if self._xdg_dirs_cache is not None and not force_refresh:
             return self._xdg_dirs_cache
 
-        places = []
-
-        # Always include Home first
         home = str(Path.home())
-        places.append(PlaceItem('Home', home, 'user-home', builtin=True))
-
-        # Try xdg-user-dir command first, fall back to parsing config file
+        places = [PlaceItem('Home', home, 'user-home', builtin=True)]
         user_dirs_config = self._parse_user_dirs_file()
 
         for dir_type, default_name, icon in self.XDG_DIRS:
-            # Try xdg-user-dir command
-            path = self.get_xdg_user_dir(dir_type)
-
-            # Fallback to config file
+            # The config file is authoritative and cheap to read; only ask
+            # the helper when it has no entry for this type.
+            path = user_dirs_config.get(f'XDG_{dir_type}_DIR')
             if not path:
-                config_key = f'XDG_{dir_type}_DIR'
-                path = user_dirs_config.get(config_key)
-
-            # Fallback to default location
+                path = self.get_xdg_user_dir(dir_type)
             if not path:
                 path = str(Path.home() / default_name)
+            if path and path != home and Path(path).is_dir():
+                places.append(PlaceItem(Path(path).name, path, icon, builtin=True))
 
-            # Only include if directory exists and is not the home directory
-            if path and path != home and Path(path).exists():
-                # Use the actual directory name, not the default name
-                actual_name = Path(path).name
-                places.append(PlaceItem(actual_name, path, icon, builtin=True))
-
-        # Always include Root at the end
         places.append(PlaceItem('Root', '/', 'drive-harddisk', builtin=True))
-
         self._xdg_dirs_cache = places
         return places
 
-    def _parse_gtk_bookmarks(self) -> List[PlaceItem]:
-        """
-        Parse GTK bookmarks file (~/.config/gtk-3.0/bookmarks).
-
-        GTK bookmarks format is one bookmark per line:
-        file:///path/to/directory [optional label]
-
-        Returns:
-            List of PlaceItem objects from bookmarks
-        """
-        bookmarks = []
-        bookmarks_file = Path.home() / '.config' / 'gtk-3.0' / 'bookmarks'
-
-        if not bookmarks_file.exists():
-            return bookmarks
-
+    @staticmethod
+    def _read_bookmark_lines(bookmarks_file: Path) -> List[str]:
         try:
-            with open(bookmarks_file, 'r') as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
+            with open(bookmarks_file, 'r', encoding='utf-8') as f:
+                return [line.rstrip('\n') for line in f if line.strip()]
+        except (OSError, UnicodeDecodeError):
+            return []
 
-                    # Split into URI and optional label
-                    parts = line.split(None, 1)
-                    uri = parts[0]
-                    label = parts[1] if len(parts) > 1 else None
-
-                    # Parse file:// URI
-                    if uri.startswith('file://'):
-                        try:
-                            parsed = urlparse(uri)
-                            path = unquote(parsed.path)
-
-                            # Use label if provided, otherwise use directory name
-                            if not label:
-                                label = Path(path).name
-
-                            # Only add if directory exists
-                            if Path(path).is_dir():
-                                bookmarks.append(PlaceItem(label, path, 'folder', builtin=False))
-
-                        except (ValueError, OSError):
-                            continue
-
-        except (OSError, IOError):
-            pass
-
+    def _parse_gtk_bookmarks(self) -> List[PlaceItem]:
+        """Parse GTK bookmarks: one ``file:///path [optional label]`` per line."""
+        bookmarks = []
+        for line in self._read_bookmark_lines(self.bookmarks_file()):
+            parts = line.strip().split(None, 1)
+            path = uri_to_path(parts[0])
+            if not path:
+                continue  # remote locations (sftp://, smb://) are not supported
+            label = parts[1].strip() if len(parts) > 1 else ''
+            if Path(path).is_dir():
+                bookmarks.append(PlaceItem(label or Path(path).name or path, path, 'folder', builtin=False))
         return bookmarks
 
-    def get_bookmarks(self, force_refresh: bool = False) -> List[PlaceItem]:
-        """
-        Get user bookmarks from GTK bookmarks file.
-
-        Args:
-            force_refresh: If True, bypass cache and re-read bookmarks
-
-        Returns:
-            List of PlaceItem objects from bookmarks
-        """
-        if self._bookmarks_cache is not None and not force_refresh:
-            return self._bookmarks_cache
-
-        self._bookmarks_cache = self._parse_gtk_bookmarks()
-        return self._bookmarks_cache
-
-    def get_all_places(self, force_refresh: bool = False) -> List[PlaceItem]:
-        """
-        Get all places: XDG directories + bookmarks.
-
-        Args:
-            force_refresh: If True, bypass cache and re-fetch all places
-
-        Returns:
-            List of all PlaceItem objects
-        """
+    def _parse_kde_places(self) -> List[PlaceItem]:
+        """User-added local folders from KDE's ``user-places.xbel`` (read-only)."""
+        xbel = _data_home() / 'user-places.xbel'
+        if not xbel.is_file():
+            return []
+        try:
+            root = ET.parse(xbel).getroot()
+        except (ET.ParseError, OSError):
+            return []
         places = []
-
-        # XDG directories first
-        places.extend(self.get_xdg_directories(force_refresh))
-
-        # Then bookmarks
-        bookmarks = self.get_bookmarks(force_refresh)
-        if bookmarks:
-            places.extend(bookmarks)
-
+        for bm in root.iter('bookmark'):
+            path = uri_to_path(bm.get('href') or '')
+            if not path:
+                continue
+            meta = {el.tag.rsplit('}', 1)[-1]: (el.text or '').strip() for el in bm.iter()}
+            if meta.get('isSystemItem') == 'true' or meta.get('IsHidden') == 'true':
+                continue
+            if meta.get('OnlyInApp'):
+                continue
+            if Path(path).is_dir():
+                title = (bm.findtext('title') or '').strip() or Path(path).name
+                places.append(PlaceItem(title, path, meta.get('icon') or 'folder', builtin=False))
         return places
 
+    def get_bookmarks(self, force_refresh: bool = False) -> List[PlaceItem]:
+        """User bookmarks (GTK first, then KDE-only ones), de-duplicated."""
+        if self._bookmarks_cache is not None and not force_refresh:
+            return self._bookmarks_cache
+        result: List[PlaceItem] = []
+        seen = set()
+        for item in self._parse_gtk_bookmarks() + self._parse_kde_places():
+            key = os.path.normpath(item.path)
+            if key not in seen:
+                seen.add(key)
+                result.append(item)
+        self._bookmarks_cache = result
+        return result
+
+    def get_all_places(self, force_refresh: bool = False) -> List[PlaceItem]:
+        """XDG directories followed by bookmarks."""
+        places = list(self.get_xdg_directories(force_refresh))
+        places.extend(self.get_bookmarks(force_refresh))
+        return places
+
+    def is_bookmarked(self, path: str) -> bool:
+        target = os.path.normpath(str(Path(path).resolve()))
+        for line in self._read_bookmark_lines(self.bookmarks_file()):
+            existing = uri_to_path(line.strip().split(None, 1)[0])
+            if existing and os.path.normpath(existing) == target:
+                return True
+        return False
+
     def add_bookmark(self, path: str, label: Optional[str] = None) -> bool:
-        """
-        Add a bookmark to GTK bookmarks file.
+        """Append a bookmark to the GTK bookmarks file.
 
-        Args:
-            path: Absolute path to directory
-            label: Optional custom label (defaults to directory name)
-
-        Returns:
-            True if bookmark was added successfully
+        Returns False if the path is not a directory or is already bookmarked.
         """
         path_obj = Path(path)
-
-        # Validate path
-        if not path_obj.exists() or not path_obj.is_dir():
+        if not path_obj.is_dir():
             return False
-
-        # Make sure we have an absolute path
         path = str(path_obj.resolve())
-
-        # Determine label
-        if not label:
-            label = path_obj.name
-
-        # Create bookmarks directory if needed
-        bookmarks_dir = Path.home() / '.config' / 'gtk-3.0'
-        bookmarks_dir.mkdir(parents=True, exist_ok=True)
-
-        bookmarks_file = bookmarks_dir / 'bookmarks'
-
-        try:
-            # Check if bookmark already exists
-            existing_bookmarks = []
-            if bookmarks_file.exists():
-                with open(bookmarks_file, 'r') as f:
-                    existing_bookmarks = [line.strip() for line in f if line.strip()]
-
-            # Create new bookmark entry
-            new_bookmark = f"file://{path} {label}"
-
-            # Check if this path is already bookmarked
-            for bookmark in existing_bookmarks:
-                if bookmark.startswith(f"file://{path} ") or bookmark == f"file://{path}":
-                    return False  # Already exists
-
-            # Append new bookmark
-            with open(bookmarks_file, 'a') as f:
-                if existing_bookmarks and not existing_bookmarks[-1].endswith('\n'):
-                    f.write('\n')
-                f.write(new_bookmark + '\n')
-
-            # Clear cache to force refresh
-            self._bookmarks_cache = None
-
-            return True
-
-        except (OSError, IOError):
+        label = (label or path_obj.name).replace('\n', ' ').strip()
+        if self.is_bookmarked(path):
             return False
+
+        bookmarks_file = self.bookmarks_file()
+        try:
+            bookmarks_file.parent.mkdir(parents=True, exist_ok=True)
+            needs_newline = False
+            if bookmarks_file.exists():
+                with open(bookmarks_file, 'rb') as f:
+                    data = f.read()
+                needs_newline = bool(data) and not data.endswith(b'\n')
+            entry = path_to_uri(path) + (f' {label}' if label else '')
+            with open(bookmarks_file, 'a', encoding='utf-8') as f:
+                if needs_newline:
+                    f.write('\n')
+                f.write(entry + '\n')
+        except OSError:
+            return False
+        self._bookmarks_cache = None
+        return True
 
     def remove_bookmark(self, path: str) -> bool:
-        """
-        Remove a bookmark from GTK bookmarks file.
-
-        Args:
-            path: Absolute path to the bookmarked directory
-
-        Returns:
-            True if bookmark was removed successfully
-        """
-        bookmarks_file = Path.home() / '.config' / 'gtk-3.0' / 'bookmarks'
-
+        """Remove every GTK bookmark pointing at ``path``."""
+        bookmarks_file = self.bookmarks_file()
         if not bookmarks_file.exists():
             return False
-
-        try:
-            # Read all bookmarks
-            with open(bookmarks_file, 'r') as f:
-                bookmarks = [line.strip() for line in f if line.strip()]
-
-            # Filter out the bookmark to remove
-            path = str(Path(path).resolve())
-            new_bookmarks = [
-                b for b in bookmarks
-                if not (b.startswith(f"file://{path} ") or b == f"file://{path}")
-            ]
-
-            # If nothing changed, bookmark wasn't found
-            if len(new_bookmarks) == len(bookmarks):
-                return False
-
-            # Write back the filtered bookmarks
-            with open(bookmarks_file, 'w') as f:
-                for bookmark in new_bookmarks:
-                    f.write(bookmark + '\n')
-
-            # Clear cache to force refresh
-            self._bookmarks_cache = None
-
-            return True
-
-        except (OSError, IOError):
+        target = os.path.normpath(str(Path(path).resolve()))
+        lines = self._read_bookmark_lines(bookmarks_file)
+        kept = []
+        for line in lines:
+            existing = uri_to_path(line.strip().split(None, 1)[0])
+            if existing and os.path.normpath(existing) == target:
+                continue
+            kept.append(line)
+        if len(kept) == len(lines):
             return False
+        try:
+            fd, tmp = tempfile.mkstemp(dir=bookmarks_file.parent, prefix='.bookmarks-')
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                f.writelines(line + '\n' for line in kept)
+            os.replace(tmp, bookmarks_file)
+        except OSError:
+            return False
+        self._bookmarks_cache = None
+        return True
 
     def clear_cache(self):
         """Clear all cached data"""

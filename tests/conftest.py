@@ -1,7 +1,10 @@
 import os
+import shutil
 import sys
-import pytest
+import tempfile
 from pathlib import Path
+
+import pytest
 
 # Add src directory to Python path for imports
 PROJECT_ROOT = Path(__file__).parent.parent
@@ -12,7 +15,20 @@ if str(SRC_DIR) not in sys.path:
 # Force offscreen platform early for all tests before any Qt import to reduce GUI driver related crashes
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtWidgets import QApplication
+# Isolate the test session from the real user account: settings, crash logs,
+# bookmarks, mimeapps.list and the trash all derive from HOME / XDG_*_HOME.
+# Without this, tests would overwrite ~/.config/litterbox/settings.json and
+# depend on (and modify) the developer's own default applications.
+_TEST_HOME = tempfile.mkdtemp(prefix="litterbox-test-home-")
+os.environ["HOME"] = _TEST_HOME
+for _var in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
+    os.environ.pop(_var, None)
+# A neutral desktop so desktop-specific mimeapps.list files and
+# OnlyShowIn/NotShowIn filtering behave the same on every machine.
+os.environ["XDG_CURRENT_DESKTOP"] = "LitterBoxTest"
+
+from PyQt6.QtWidgets import QApplication  # noqa: E402
+
 
 @pytest.fixture(scope="session", autouse=True)
 def qapp():
@@ -23,3 +39,4 @@ def qapp():
     """
     app = QApplication.instance() or QApplication([])
     yield app
+    shutil.rmtree(_TEST_HOME, ignore_errors=True)

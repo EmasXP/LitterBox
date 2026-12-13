@@ -1,12 +1,5 @@
-import os
-import sys
-import subprocess
+"""MIME detection: in-process (QMimeDatabase), cached, no helper processes."""
 from unittest.mock import patch
-
-CURRENT_DIR = os.path.dirname(__file__)
-SRC_DIR = os.path.join(CURRENT_DIR, 'src')
-if os.path.isdir(SRC_DIR) and SRC_DIR not in sys.path:
-    sys.path.insert(0, SRC_DIR)
 
 from core.application_manager import ApplicationManager
 
@@ -14,32 +7,44 @@ from core.application_manager import ApplicationManager
 def test_get_mime_type_caches_results(tmp_path):
     target = tmp_path / 'script.py'
     target.write_text('print("hi")')
-
-    calls = []
-
-    def fake_run(cmd, capture_output=False, text=False, check=False):
-        calls.append(cmd)
-        return subprocess.CompletedProcess(cmd, 0, stdout='text/x-python\n', stderr='')
-
-    with patch('core.application_manager.subprocess.run', side_effect=fake_run):
-        mgr = ApplicationManager()
-        mime1 = mgr.get_mime_type(str(target))
-        mime2 = mgr.get_mime_type(str(target))
-
-    assert mime1 == 'text/x-python'
-    assert mime2 == 'text/x-python'
-    assert len(calls) == 1, 'Expected xdg-mime query to be executed only once due to caching'
+    mgr = ApplicationManager()
+    with patch.object(mgr, '_detect_mime', wraps=mgr._detect_mime) as detect:
+        assert mgr.get_mime_type(str(target)) == 'text/x-python'
+        assert mgr.get_mime_type(str(target)) == 'text/x-python'
+    assert detect.call_count == 1, 'second lookup should come from the cache'
 
 
-def test_get_mime_type_skip_system_query_avoids_subprocess(tmp_path):
+def test_cache_invalidated_when_file_changes(tmp_path):
+    import os
+    target = tmp_path / 'data'
+    target.write_text('plain words')
+    mgr = ApplicationManager()
+    first = mgr.get_mime_type(str(target))
+    target.write_bytes(b'%PDF-1.4\n%binary')
+    os.utime(target, ns=(1, 10**18))
+    assert first == 'text/plain'
+    assert mgr.get_mime_type(str(target)) == 'application/pdf'
+
+
+def test_no_subprocess_is_spawned_for_mime_detection(tmp_path):
     target = tmp_path / 'notes.py'
     target.write_text('#!/usr/bin/env python')
 
     def boom(*_args, **_kwargs):
-        raise AssertionError('xdg-mime should not be executed when skip_system_query=True')
+        raise AssertionError('MIME detection must not spawn processes')
 
     with patch('core.application_manager.subprocess.run', side_effect=boom):
         mgr = ApplicationManager()
-        mime = mgr.get_mime_type(str(target), skip_system_query=True)
+        assert mgr.get_mime_type(str(target)) == 'text/x-python'
+        assert mgr.get_mime_type(str(target), skip_system_query=True) == 'text/x-python'
 
-    assert mime == 'text/x-python'
+
+def test_skip_system_query_matches_by_name_only(tmp_path):
+    # Content says PDF, name says text: name-only matching must not read content.
+    target = tmp_path / 'readme.txt'
+    target.write_bytes(b'%PDF-1.4\n')
+    assert ApplicationManager().get_mime_type(str(target), skip_system_query=True) == 'text/plain'
+
+
+def test_mime_comment_is_human_readable():
+    assert ApplicationManager().mime_comment('image/png').lower() != 'image/png'

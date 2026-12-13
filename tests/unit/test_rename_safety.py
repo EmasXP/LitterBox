@@ -64,7 +64,9 @@ class TestRenameDoesNotClobber:
         f = tmp_path / "src.txt"
         f.write_text("data")
 
-        with patch("core.file_operations.os.link", wraps=os.link) as link:
+        # Force the portable path (as on systems without renameat2).
+        with patch("core.file_transfer.atomic_rename_noreplace_status", return_value="unsupported"), \
+                patch("core.file_operations.os.link", wraps=os.link) as link:
             ok, result = FileOperations.rename_item(str(f), "dst.txt")
             assert ok
             link.assert_called_once()
